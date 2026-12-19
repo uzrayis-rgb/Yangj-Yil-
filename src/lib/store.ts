@@ -7,6 +7,7 @@ import {
   type FutureLetterItem,
   type ReportItem,
   type TreeGiftItem,
+  type UserPreferences,
   type UserProfile,
   type WishItem,
 } from '../types.ts';
@@ -67,6 +68,7 @@ function mapTreeGift(data: Record<string, unknown>): TreeGiftItem {
 // ---- Telegram-Only Authentication ----
 export async function authenticateWithTelegramInitData(initData: string): Promise<{
   profile: UserProfile;
+  preferences?: UserPreferences;
   isAdmin: boolean;
   startParam: string | null;
 }> {
@@ -74,6 +76,7 @@ export async function authenticateWithTelegramInitData(initData: string): Promis
     ok: boolean;
     token: string;
     profile: Record<string, unknown>;
+    preferences?: UserPreferences;
     isAdmin: boolean;
     startParam: string | null;
   }>('/api/telegram/auth', {
@@ -83,6 +86,7 @@ export async function authenticateWithTelegramInitData(initData: string): Promis
   setSessionToken(res.token);
   return {
     profile: mapProfile(res.profile),
+    preferences: res.preferences,
     isAdmin: Boolean(res.isAdmin),
     startParam: res.startParam || null,
   };
@@ -90,16 +94,43 @@ export async function authenticateWithTelegramInitData(initData: string): Promis
 
 export async function fetchCurrentSession(): Promise<{
   profile: UserProfile;
+  preferences?: UserPreferences;
   isAdmin: boolean;
 } | null> {
   try {
     const res = await apiFetch<{
       ok: boolean;
       profile: Record<string, unknown>;
+      preferences?: UserPreferences;
       isAdmin: boolean;
     }>('/api/auth/me');
     if (!res.ok) return null;
-    return { profile: mapProfile(res.profile), isAdmin: Boolean(res.isAdmin) };
+    return {
+      profile: mapProfile(res.profile),
+      preferences: res.preferences,
+      isAdmin: Boolean(res.isAdmin),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchUserPreferences(): Promise<UserPreferences | null> {
+  try {
+    const res = await apiFetch<{ preferences: UserPreferences }>('/api/preferences');
+    return res.preferences || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveUserPreferences(patch: Partial<UserPreferences>): Promise<UserPreferences | null> {
+  try {
+    const res = await apiFetch<{ ok: boolean; preferences: UserPreferences }>('/api/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return res.preferences || null;
   } catch {
     return null;
   }

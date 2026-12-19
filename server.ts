@@ -2,15 +2,33 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import {
   addAuditLog,
+  claimTelegramUpdateId,
+  deleteMusicTrackRecord,
+  deleteTreeGiftRecord,
+  deleteWishAndAdjustCounters,
   getDb,
-  saveDb,
+  getStorageStatus,
+  initDb,
+  insertMusicTrack,
+  loadMusicBinary,
+  renameMusicTrack,
+  ROOT_DIR,
+  saveDailyProgressRecord,
+  saveFutureLetterRecord,
+  saveReferralRecord,
+  saveReport,
+  saveSettingsRecord,
+  saveTreeGift,
+  saveUser,
+  saveWishAndCounters,
+  updateReportStatus,
   upsertTelegramUser,
+  type DbMusicTrack,
   type DbTreeGift,
   type DbUser,
 } from './server/db.ts';
@@ -28,11 +46,11 @@ import {
   getPublicAppUrl,
   getResolvedBotUsername,
   isTelegramAdmin,
+  isWebhookModeActive,
   refreshWebhookStatus,
   registerTelegramWebhook,
   sendTelegramMessage,
   sendTelegramWelcomePhoto,
-  stopTelegramPolling,
   verifyTelegramInitData,
   WELCOME_CAPTION_UZ,
   WELCOME_IMAGE_DIR,
@@ -42,9 +60,6 @@ import { computeNonOverlappingGiftPosition, getGiftById } from './src/data/gifts
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -52,10 +67,6 @@ const isProduction = process.env.NODE_ENV === 'production';
 const SESSION_SIGNING_KEY =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
-
-// Persistent server-side music storage directory (survives restarts)
-const MUSIC_DIR = path.resolve(__dirname, 'data', 'music');
-const MUSIC_STATE_PATH = path.resolve(MUSIC_DIR, 'music_state.json');
 const MAX_MUSIC_BYTES = 20 * 1024 * 1024; // 20 MB
 
 const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, string> = {
@@ -79,72 +90,8 @@ const EXT_TO_MIME: Record<string, string> = {
   '.webm': 'audio/webm',
 };
 
-interface StoredMusicTrack {
-  id: string;
-  name: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  source: 'admin_web' | 'telegram_bot';
-  createdAt: string;
-}
-
-interface MusicState {
-  activeTrackId: string | null;
-  version: number;
-  updatedAt: string | null;
-  tracks: StoredMusicTrack[];
-}
-
-function ensureMusicDir(): void {
-  fs.mkdirSync(MUSIC_DIR, { recursive: true });
-}
-
 function isValidTrackId(id: string): boolean {
   return typeof id === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(id);
-}
-
-function resolveMusicFile(fileName: string): string | null {
-  const safeBase = path.basename(fileName);
-  const resolved = path.resolve(MUSIC_DIR, safeBase);
-  if (!resolved.startsWith(MUSIC_DIR + path.sep)) return null;
-  return resolved;
-}
-
-function loadMusicState(): MusicState {
-  ensureMusicDir();
-  try {
-    if (fs.existsSync(MUSIC_STATE_PATH)) {
-      const raw = JSON.parse(fs.readFileSync(MUSIC_STATE_PATH, 'utf8')) as Partial<MusicState>;
-      const tracks = Array.isArray(raw.tracks)
-        ? raw.tracks.filter((t) => t && isValidTrackId(t.id) && typeof t.fileName === 'string')
-        : [];
-      const validTracks = tracks.filter((t) => {
-        const p = resolveMusicFile(t.fileName);
-        return p !== null && fs.existsSync(p);
-      });
-      const activeId =
-        typeof raw.activeTrackId === 'string' && validTracks.some((t) => t.id === raw.activeTrackId)
-          ? raw.activeTrackId
-          : null;
-      return {
-        activeTrackId: activeId,
-        version: typeof raw.version === 'number' && raw.version >= 1 ? raw.version : 1,
-        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
-        tracks: validTracks,
-      };
-    }
-  } catch (err) {
-    console.error('Failed to read music_state.json:', err);
-  }
-  return { activeTrackId: null, version: 1, updatedAt: null, tracks: [] };
-}
-
-function saveMusicState(state: MusicState): void {
-  ensureMusicDir();
-  const tmpPath = `${MUSIC_STATE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
-  fs.renameSync(tmpPath, MUSIC_STATE_PATH);
 }
 
 function safeDecodeHeader(raw: string | string[] | undefined, fallback: string): string {
@@ -159,7 +106,7 @@ function safeDecodeHeader(raw: string | string[] | undefined, fallback: string):
 
 function sanitizeTrackName(raw: string, fallback = 'Yangi yil musiqasi'): string {
   const cleaned = raw
-    .replace(/\.[^.]+$/, '')
+    .replace(/\.(mp3|m4a|ogg|wav|aac|webm)$/i, '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[<>]/g, '')
     .trim()
@@ -167,10 +114,54 @@ function sanitizeTrackName(raw: string, fallback = 'Yangi yil musiqasi'): string
   return cleaned || fallback;
 }
 
-function formatTrackResponse(track: StoredMusicTrack) {
+// Validate external audio URL safely (block javascript:, data:, loopback & private IP ranges)
+function validateExternalAudioUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 1000) {
+    return { ok: false, error: "Audio URL noto'g'ri." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Haqiqiy HTTPS audio havola kiriting." };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Faqat https:// yoki http:// havolalarga ruxsat etiladi.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return { ok: false, error: 'Ichki yoki mahalliy havolalarga ruxsat etilmaydi.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function formatTrackResponse(track: DbMusicTrack) {
   return {
-    ...track,
-    url: `/api/music/stream/${encodeURIComponent(track.id)}`,
+    id: track.id,
+    name: track.name,
+    fileName: track.fileName,
+    mimeType: track.mimeType,
+    sizeBytes: track.sizeBytes,
+    source: track.source,
+    sourceType: track.sourceType,
+    url:
+      track.sourceType === 'url' && track.audioUrl
+        ? track.audioUrl
+        : `/api/music/stream/${encodeURIComponent(track.id)}`,
+    audioUrl: track.sourceType === 'url' ? track.audioUrl || null : null,
+    createdAt: track.createdAt,
   };
 }
 
@@ -204,14 +195,14 @@ function hasValidAudioSignature(buf: Buffer, ext: string): boolean {
   return false;
 }
 
-function storeNewAudioTrack(params: {
+async function storeNewUploadedTrack(params: {
   buffer: Buffer;
   name: string;
   mimeType: string;
   originalFileName?: string;
   source: 'admin_web' | 'telegram_bot';
   activateImmediately?: boolean;
-}): { track: StoredMusicTrack; state: MusicState } {
+}): Promise<{ track: DbMusicTrack; activeTrackId: string | null; version: number; updatedAt: string }> {
   if (params.buffer.length === 0 || params.buffer.length > MAX_MUSIC_BYTES) {
     throw new Error("Audio fayl hajmi 1 baytdan 20 MB gacha bo'lishi kerak.");
   }
@@ -232,32 +223,52 @@ function storeNewAudioTrack(params: {
 
   const id = `trk_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const fileName = `${id}${ext}`;
-  const dest = resolveMusicFile(fileName);
-  if (!dest) throw new Error("Xavfsiz fayl yo'lini yaratib bo'lmadi.");
+  const now = new Date().toISOString();
 
-  ensureMusicDir();
-  fs.writeFileSync(dest, params.buffer);
-
-  const track: StoredMusicTrack = {
+  const track: DbMusicTrack = {
     id,
     name: sanitizeTrackName(params.name || params.originalFileName || 'Yangi yil musiqasi'),
     fileName,
     mimeType: EXT_TO_MIME[ext] || normalizedMime || 'audio/mpeg',
     sizeBytes: params.buffer.length,
     source: params.source,
-    createdAt: new Date().toISOString(),
+    sourceType: 'upload',
+    audioUrl: null,
+    createdAt: now,
   };
 
-  const state = loadMusicState();
-  state.tracks.unshift(track);
-  if (params.activateImmediately) {
-    state.activeTrackId = track.id;
-  }
-  state.version += 1;
-  state.updatedAt = new Date().toISOString();
-  saveMusicState(state);
+  await insertMusicTrack(track, params.buffer);
 
-  return { track, state };
+  const db = getDb();
+  const nextSettings = {
+    ...db.settings,
+    activeMusicId: params.activateImmediately ? track.id : db.settings.activeMusicId,
+    musicVersion: db.settings.musicVersion + 1,
+    updatedAt: now,
+  };
+  await saveSettingsRecord(nextSettings);
+
+  return {
+    track,
+    activeTrackId: nextSettings.activeMusicId,
+    version: nextSettings.musicVersion,
+    updatedAt: nextSettings.updatedAt,
+  };
+}
+
+function getActiveMusicPayload() {
+  const db = getDb();
+  const active = db.settings.activeMusicId
+    ? db.musicTracks.find((t) => t.id === db.settings.activeMusicId) || null
+    : null;
+  return {
+    activeTrack: active ? formatTrackResponse(active) : null,
+    activeTrackId: active?.id || null,
+    tracks: db.musicTracks.map(formatTrackResponse),
+    version: db.settings.musicVersion,
+    updatedAt: db.settings.updatedAt,
+    defaultBuiltin: !active,
+  };
 }
 
 // ---- Signed Bearer Session Tokens (Telegram-Only Authentication) ----
@@ -323,9 +334,7 @@ function readBearerUser(req: Request): { user: DbUser; isAdmin: boolean } | null
 function requireTelegramAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const session = readBearerUser(req);
   if (!session) {
-    res.status(401).json({
-      error: "Iltimos, Telegram hisobingiz orqali tizimga kiring.",
-    });
+    res.status(401).json({ error: 'Iltimos, Telegram hisobingiz orqali tizimga kiring.' });
     return;
   }
   req.tgUser = session.user;
@@ -387,19 +396,6 @@ function getSortedTreeGifts(): DbTreeGift[] {
     .slice(0, 120);
 }
 
-function getActiveMusicPayload() {
-  const state = loadMusicState();
-  const active = state.activeTrackId
-    ? state.tracks.find((t) => t.id === state.activeTrackId) || null
-    : null;
-  return {
-    activeTrack: active ? formatTrackResponse(active) : null,
-    version: state.version,
-    updatedAt: state.updatedAt,
-    defaultBuiltin: !active,
-  };
-}
-
 const BANNED_PATTERNS = [
   /https?:\/\/\S+\.(ru|xyz|top|click)\b/i,
   /\b(casino|stavka|1xbet|porn|sex|scam|crypto\s+giveaway)\b/i,
@@ -430,7 +426,7 @@ function formatTashkentTime(date: Date): string {
   }).format(date);
 }
 
-function recordReferralSafe(inviterCodeOrUid: string, invitedUid: string) {
+async function recordReferralSafe(inviterCodeOrUid: string, invitedUid: string): Promise<void> {
   const db = getDb();
   const clean = inviterCodeOrUid.trim();
   if (!clean || clean === invitedUid) return;
@@ -442,15 +438,19 @@ function recordReferralSafe(inviterCodeOrUid: string, invitedUid: string) {
   if (!inviter || inviter.uid === invitedUid) return;
   const refId = `${inviter.uid}__${invitedUid}`;
   if (db.referrals[refId]) return;
-  db.referrals[refId] = {
-    id: refId,
-    inviterId: inviter.uid,
-    invitedUserId: invitedUid,
-    createdAt: new Date().toISOString(),
-  };
-  inviter.referralCount += 1;
-  inviter.updatedAt = new Date().toISOString();
-  saveDb();
+  try {
+    await saveReferralRecord(
+      {
+        id: refId,
+        inviterId: inviter.uid,
+        invitedUserId: invitedUid,
+        createdAt: new Date().toISOString(),
+      },
+      inviter,
+    );
+  } catch (err) {
+    console.error('[DB] Failed to save referral:', err instanceof Error ? err.message : err);
+  }
 }
 
 // Rate limiter
@@ -491,7 +491,6 @@ setInterval(() => {
   }
 }, 60_000).unref();
 
-// Shared Telegram Update Handler (used identically by BOTH Webhook AND Polling!)
 async function sendPersonalWishShareMessage(
   chatId: number | string,
   user: DbUser,
@@ -524,14 +523,17 @@ async function sendPersonalWishShareMessage(
   );
 }
 
+// Shared Telegram Update Handler (used identically by BOTH Webhook AND Polling!)
 async function handleTelegramUpdate(update: Record<string, unknown>): Promise<void> {
   const updateId = typeof update?.update_id === 'number' ? update.update_id : undefined;
   if (updateId !== undefined) {
     if (processedUpdateIds.has(updateId)) return;
     processedUpdateIds.set(updateId, Date.now());
+    const claimed = await claimTelegramUpdateId(updateId);
+    if (!claimed) return;
   }
 
-  // Handle inline buttons (personal wish sharing + admin music management)
+  // Handle inline buttons — ALWAYS answer callback_query so Telegram never hangs!
   if (update?.callback_query && typeof update.callback_query === 'object') {
     const cq = update.callback_query as {
       id: string;
@@ -542,81 +544,90 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
     const chatId = cq.message?.chat?.id;
     const data = cq.data || '';
 
-    if (data === 'share_my_link') {
-      await answerCallbackQuery(cq.id, 'Shaxsiy havolangiz tayyor!');
-      if (chatId && cq.from?.id) {
-        const { user } = upsertTelegramUser({
-          telegramId: cq.from.id,
-          firstName: cq.from.first_name,
-          lastName: cq.from.last_name,
-          username: cq.from.username,
-        });
-        await sendPersonalWishShareMessage(chatId, user, getPublicAppUrl());
+    try {
+      if (data === 'share_my_link') {
+        await answerCallbackQuery(cq.id, 'Shaxsiy havolangiz tayyor!');
+        if (chatId && cq.from?.id) {
+          const { user } = await upsertTelegramUser({
+            telegramId: cq.from.id,
+            firstName: cq.from.first_name,
+            lastName: cq.from.last_name,
+            username: cq.from.username,
+          });
+          await sendPersonalWishShareMessage(chatId, user, getPublicAppUrl());
+        }
+        return;
       }
-      return;
-    }
 
-    if (!isTelegramAdmin(cq.from?.id)) {
-      await answerCallbackQuery(cq.id, 'Bu tugma faqat administratorlar uchun.');
-      return;
-    }
+      if (!isTelegramAdmin(cq.from?.id)) {
+        await answerCallbackQuery(cq.id, 'Bu tugma faqat administratorlar uchun.');
+        return;
+      }
 
-    if (data.startsWith('music_activate:')) {
-      const trackId = data.slice('music_activate:'.length);
-      const state = loadMusicState();
-      const track = state.tracks.find((t) => t.id === trackId);
-      if (track) {
-        state.activeTrackId = track.id;
-        state.version += 1;
-        state.updatedAt = new Date().toISOString();
-        saveMusicState(state);
+      const db = getDb();
+      if (data.startsWith('music_activate:')) {
+        const trackId = data.slice('music_activate:'.length);
+        const track = db.musicTracks.find((t) => t.id === trackId);
+        if (track) {
+          await saveSettingsRecord({
+            ...db.settings,
+            activeMusicId: track.id,
+            musicVersion: db.settings.musicVersion + 1,
+            updatedAt: new Date().toISOString(),
+          });
+          broadcastEvent('music', getActiveMusicPayload());
+          await answerCallbackQuery(cq.id, '✅ Musiqa faollashtirildi!');
+          if (chatId) {
+            await sendTelegramMessage(
+              chatId,
+              `✅ <b>Faol musiqa yangilandi!</b>\n🎵 <b>${escapeHtml(track.name)}</b>\n\nBarcha foydalanuvchilar Mini App ichida ushbu musiqani eshitishadi.`,
+            );
+          }
+        } else {
+          await answerCallbackQuery(cq.id, 'Musiqa topilmadi.');
+        }
+      } else if (data === 'music_stop') {
+        await saveSettingsRecord({
+          ...db.settings,
+          activeMusicId: null,
+          musicVersion: db.settings.musicVersion + 1,
+          updatedAt: new Date().toISOString(),
+        });
         broadcastEvent('music', getActiveMusicPayload());
-        await answerCallbackQuery(cq.id, '✅ Musiqa faollashtirildi!');
+        await answerCallbackQuery(cq.id, "Standart Yangi yil musiqasiga o'tildi.");
         if (chatId) {
           await sendTelegramMessage(
             chatId,
-            `✅ <b>Faol musiqa yangilandi!</b>\n🎵 <b>${escapeHtml(track.name)}</b>\n\nBarcha foydalanuvchilar Mini App ichida ushbu musiqani eshitishadi.`,
+            '🎵 Maxsus musiqa to‘xtatildi. Mini App standart Yangi yil instrumental musiqasiga qaytdi.',
           );
         }
-      } else {
-        await answerCallbackQuery(cq.id, 'Musiqa topilmadi.');
-      }
-    } else if (data === 'music_stop') {
-      const state = loadMusicState();
-      state.activeTrackId = null;
-      state.version += 1;
-      state.updatedAt = new Date().toISOString();
-      saveMusicState(state);
-      broadcastEvent('music', getActiveMusicPayload());
-      await answerCallbackQuery(cq.id, "Standart Yangi yil musiqasiga o'tildi.");
-      if (chatId) {
-        await sendTelegramMessage(
-          chatId,
-          '🎵 Maxsus musiqa to‘xtatildi. Mini App standart Yangi yil instrumental musiqasiga qaytdi.',
-        );
-      }
-    } else if (data.startsWith('music_delete:')) {
-      const trackId = data.slice('music_delete:'.length);
-      const state = loadMusicState();
-      const idx = state.tracks.findIndex((t) => t.id === trackId);
-      if (idx !== -1) {
-        const [removed] = state.tracks.splice(idx, 1);
-        const fp = resolveMusicFile(removed.fileName);
-        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
-        if (state.activeTrackId === trackId) state.activeTrackId = null;
-        state.version += 1;
-        state.updatedAt = new Date().toISOString();
-        saveMusicState(state);
-        broadcastEvent('music', getActiveMusicPayload());
-        await answerCallbackQuery(cq.id, "🗑 Musiqa o'chirildi.");
-        if (chatId) {
-          await sendTelegramMessage(chatId, `🗑 <b>${escapeHtml(removed.name)}</b> kutubxonadan o‘chirildi.`);
+      } else if (data.startsWith('music_delete:')) {
+        const trackId = data.slice('music_delete:'.length);
+        const removed = await deleteMusicTrackRecord(trackId);
+        if (removed) {
+          await saveSettingsRecord({
+            ...db.settings,
+            activeMusicId: db.settings.activeMusicId === trackId ? null : db.settings.activeMusicId,
+            musicVersion: db.settings.musicVersion + 1,
+            updatedAt: new Date().toISOString(),
+          });
+          broadcastEvent('music', getActiveMusicPayload());
+          await answerCallbackQuery(cq.id, "🗑 Musiqa o'chirildi.");
+          if (chatId) {
+            await sendTelegramMessage(
+              chatId,
+              `🗑 <b>${escapeHtml(removed.name)}</b> kutubxonadan o‘chirildi.`,
+            );
+          }
+        } else {
+          await answerCallbackQuery(cq.id, 'Musiqa topilmadi.');
         }
       } else {
-        await answerCallbackQuery(cq.id, 'Musiqa topilmadi.');
+        await answerCallbackQuery(cq.id);
       }
-    } else {
-      await answerCallbackQuery(cq.id);
+    } catch (err) {
+      console.error('[TG] callback_query error:', err instanceof Error ? err.message : err);
+      await answerCallbackQuery(cq.id, 'Xatolik yuz berdi. Qayta urinib ko‘ring.');
     }
     return;
   }
@@ -650,7 +661,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
   let registeredUser: DbUser | null = null;
   if (msg.from?.id) {
     try {
-      const { user } = upsertTelegramUser({
+      const { user } = await upsertTelegramUser({
         telegramId: msg.from.id,
         firstName: msg.from.first_name,
         lastName: msg.from.last_name,
@@ -658,7 +669,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
       });
       registeredUser = user;
     } catch (err) {
-      console.error('Failed to auto-register Telegram user:', err);
+      console.error('[DB] Failed to auto-register Telegram user:', err instanceof Error ? err.message : err);
     }
   }
 
@@ -693,7 +704,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
       const mime =
         audioCandidate.mime_type || EXT_TO_MIME[path.extname(filePath).toLowerCase()] || 'audio/mpeg';
 
-      const { track } = storeNewAudioTrack({
+      const { track } = await storeNewUploadedTrack({
         buffer,
         name: displayName,
         mimeType: mime,
@@ -743,9 +754,9 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
       );
       return;
     }
-    const state = loadMusicState();
-    const active = state.activeTrackId
-      ? state.tracks.find((t) => t.id === state.activeTrackId) || null
+    const db = getDb();
+    const active = db.settings.activeMusicId
+      ? db.musicTracks.find((t) => t.id === db.settings.activeMusicId) || null
       : null;
     await sendTelegramMessage(
       msg.chat.id,
@@ -753,7 +764,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
         '🎵 <b>MUSIQA BOSHQARUVI</b>',
         '',
         `Faol musiqa: <b>${escapeHtml(active ? active.name : 'Standart Yangi yil instrumental')}</b>`,
-        `Saqlangan treklar soni: <b>${state.tracks.length}</b>`,
+        `Saqlangan treklar soni: <b>${db.musicTracks.length}</b>`,
         '',
         'Yangi musiqa yuklash uchun MP3 / audio faylni shu botga yuboring.',
       ].join('\n'),
@@ -772,7 +783,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
     const startParam = parts[1] && /^[a-zA-Z0-9_\-]{3,64}$/.test(parts[1]) ? parts[1] : '';
     let inviterName: string | undefined;
     if (startParam && registeredUser) {
-      recordReferralSafe(startParam, registeredUser.uid);
+      await recordReferralSafe(startParam, registeredUser.uid);
       const db = getDb();
       const inviter = Object.values(db.users).find(
         (u) =>
@@ -837,21 +848,17 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
     const text = isRevealed
       ? `🎄 <b>Tilaklarim</b>\nYangi yil muborak! Sizga jami <b>${receivedCount} ta</b> tilak kelgan. Ularni o‘qish uchun quyidagi tugmani bosing:`
       : `🎄 <b>Tilaklarim</b>\nTilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄\n\nHozircha sizga kelgan tilaklar soni: <b>${receivedCount} ta</b>`;
-    await sendTelegramMessage(
-      msg.chat.id,
-      text,
-      {
-        inline_keyboard: [
-          [
-            {
-              text: '🎄 Tilaklarimni ochish',
-              web_app: { url: appBaseUrl ? `${appBaseUrl}/?open=wishes` : 'https://t.me' },
-            },
-          ],
-          [{ text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' }],
+    await sendTelegramMessage(msg.chat.id, text, {
+      inline_keyboard: [
+        [
+          {
+            text: '🎄 Tilaklarimni ochish',
+            web_app: { url: appBaseUrl ? `${appBaseUrl}/?open=wishes` : 'https://t.me' },
+          },
         ],
-      },
-    );
+        [{ text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' }],
+      ],
+    });
     return;
   }
 
@@ -885,7 +892,6 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
     return;
   }
 
-  // Fallback for private chat messages so users are never ignored
   if (msg.chat.type === 'private') {
     await sendTelegramMessage(
       msg.chat.id,
@@ -917,6 +923,18 @@ const treeGiftSchema = z.object({
 });
 const referralSchema = z.object({ inviterCode: z.string().min(2).max(128) });
 const activateMusicSchema = z.object({ trackId: z.string().nullable() });
+const addMusicUrlSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  url: z.string().trim().min(8).max(1000),
+  activateImmediately: z.boolean().optional(),
+});
+const renameMusicSchema = z.object({ name: z.string().trim().min(1).max(100) });
+const preferencesSchema = z.object({
+  preferredTrackId: z.string().max(64).nullable().optional(),
+  musicMuted: z.boolean().optional(),
+  musicVolume: z.number().min(0).max(1).optional(),
+  language: z.enum(['uz']).optional(),
+});
 const settingsSchema = z.object({
   revealAt: z.string().min(8).max(64),
   futureLetterUnlockAt: z.string().min(8).max(64),
@@ -925,8 +943,7 @@ const settingsSchema = z.object({
 const blockUserSchema = z.object({ isBlocked: z.boolean() });
 
 async function startServer() {
-  ensureMusicDir();
-  getDb(); // Ensure DB file exists and loads cleanly
+  await initDb();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -943,7 +960,7 @@ async function startServer() {
     rateLimit(15, 60_000),
     requireTelegramAdmin,
     express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       try {
         const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         const contentType = String(req.headers['content-type'] || 'audio/mpeg');
@@ -951,7 +968,7 @@ async function startServer() {
         const rawFile = safeDecodeHeader(req.headers['x-file-name'], 'music.mp3');
         const activate = String(req.headers['x-activate'] || '1') !== '0';
 
-        const { track, state } = storeNewAudioTrack({
+        const saved = await storeNewUploadedTrack({
           buffer,
           name: rawName,
           mimeType: contentType,
@@ -961,18 +978,17 @@ async function startServer() {
         });
 
         if (req.tgUser) {
-          addAuditLog(req.tgUser.uid, 'UPLOAD_MUSIC', track.id, track.name);
+          await addAuditLog(req.tgUser.uid, 'UPLOAD_MUSIC', saved.track.id, saved.track.name);
         }
-        if (activate) {
-          broadcastEvent('music', getActiveMusicPayload());
-        }
+        broadcastEvent('music', getActiveMusicPayload());
 
         res.json({
           ok: true,
-          track: formatTrackResponse(track),
-          activeTrackId: state.activeTrackId,
-          version: state.version,
-          updatedAt: state.updatedAt,
+          track: formatTrackResponse(saved.track),
+          activeTrackId: saved.activeTrackId,
+          version: saved.version,
+          updatedAt: saved.updatedAt,
+          storageEngine: getStorageStatus().engine,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Musiqani saqlab bo'lmadi.";
@@ -1024,13 +1040,16 @@ async function startServer() {
 
   // ---- Health & Authoritative Time ----
   app.get('/api/health', (_req, res) => {
-    const state = loadMusicState();
     const db = getDb();
     const bot = getBotStatus();
+    const storage = getStorageStatus();
     res.json({
       ok: true,
       service: '00:00 — Magic New Year',
       authMode: 'telegram_only',
+      storageEngine: storage.engine,
+      postgresConfigured: storage.postgresConfigured,
+      dbConnected: storage.connected,
       serverTimeIso: new Date().toISOString(),
       tashkentTime: formatTashkentTime(new Date()),
       telegramBotConfigured: bot.configured,
@@ -1038,9 +1057,10 @@ async function startServer() {
       telegramMode: bot.mode,
       botUsername: getResolvedBotUsername(),
       usersCount: Object.keys(db.users).length,
+      wishesCount: Object.keys(db.wishes).length,
       treeGiftsCount: Object.keys(db.treeGifts).length,
-      activeMusicVersion: state.version,
-      musicTracksCount: state.tracks.length,
+      activeMusicVersion: db.settings.musicVersion,
+      musicTracksCount: db.musicTracks.length,
     });
   });
 
@@ -1076,7 +1096,6 @@ async function startServer() {
   });
 
   app.post('/api/telegram/register-webhook', requireTelegramAdmin, async (_req, res) => {
-    stopTelegramPolling();
     const result = await registerTelegramWebhook();
     if (!result.ok) {
       res.status(400).json(result);
@@ -1086,7 +1105,7 @@ async function startServer() {
   });
 
   // ---- Telegram-Only Authentication ----
-  app.post('/api/telegram/auth', rateLimit(40, 60_000), (req, res) => {
+  app.post('/api/telegram/auth', rateLimit(40, 60_000), async (req, res) => {
     const parsed = authSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ ok: false, error: "Noto'g'ri Telegram initData." });
@@ -1097,7 +1116,7 @@ async function startServer() {
     if (!botToken) {
       res.status(503).json({
         ok: false,
-        error: 'TELEGRAM_BOT_TOKEN serverda sozlanmagan.',
+        error: 'Bot token serverda sozlanmagan (TELEGRAM_BOT_TOKEN / BOT_TOKEN).',
       });
       return;
     }
@@ -1106,79 +1125,139 @@ async function startServer() {
     if (!verified) {
       res.status(401).json({
         ok: false,
-        error: "Telegram autentifikatsiya imzosi tasdiqlanmadi. Ilovani Telegram orqali qayta oching.",
+        error: 'Telegram autentifikatsiya imzosi tasdiqlanmadi. Ilovani Telegram orqali qayta oching.',
       });
       return;
     }
 
-    const { user } = upsertTelegramUser({
-      telegramId: verified.user.id,
-      firstName: verified.user.first_name,
-      lastName: verified.user.last_name,
-      username: verified.user.username,
-      photoUrl: verified.user.photo_url,
-    });
+    try {
+      const { user } = await upsertTelegramUser({
+        telegramId: verified.user.id,
+        firstName: verified.user.first_name,
+        lastName: verified.user.last_name,
+        username: verified.user.username,
+        photoUrl: verified.user.photo_url,
+      });
 
-    if (user.isBlocked) {
-      res.status(403).json({ ok: false, error: 'Sizning hisobingiz bloklangan.' });
-      return;
+      if (verified.startParam) {
+        await recordReferralSafe(verified.startParam, user.uid);
+      }
+
+      const token = createSessionToken(user.uid, user.telegramId);
+      res.json({
+        ok: true,
+        token,
+        profile: serializePublicUser(user),
+        preferences: {
+          preferredTrackId: user.preferredTrackId ?? null,
+          musicMuted: Boolean(user.musicMuted),
+          musicVolume: typeof user.musicVolume === 'number' ? user.musicVolume : 0.55,
+          language: user.language || 'uz',
+        },
+        isAdmin: isTelegramAdmin(user.telegramId),
+        startParam: verified.startParam,
+      });
+    } catch (err) {
+      console.error('[AUTH] Failed to persist Telegram user:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: "Ma'lumotlar bazasiga yozishda xatolik." });
     }
-
-    if (verified.startParam) {
-      recordReferralSafe(verified.startParam, user.uid);
-    }
-
-    const token = createSessionToken(user.uid, user.telegramId);
-    res.json({
-      ok: true,
-      token,
-      profile: serializePublicUser(user),
-      isAdmin: isTelegramAdmin(user.telegramId),
-      startParam: verified.startParam,
-    });
   });
 
-  // Keep /api/telegram/verify compatible
   app.post('/api/telegram/verify', rateLimit(30, 60_000), (req, res) => {
     const parsed = authSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ ok: false, error: "Noto'g'ri Telegram ma'lumotlari." });
+      res.status(400).json({ ok: false, error: "Noto'g'ri Telegram initData." });
       return;
     }
     const botToken = getBotToken();
     if (!botToken) {
-      res.status(503).json({ ok: false, configured: false, error: 'TELEGRAM_BOT_TOKEN sozlanmagan.' });
+      res.status(503).json({ ok: false, error: 'Bot token serverda sozlanmagan.' });
       return;
     }
     const verified = verifyTelegramInitData(parsed.data.initData, botToken);
     if (!verified) {
-      res.status(401).json({ ok: false, configured: true, error: 'Telegram imzosi tasdiqlanmadi.' });
+      res.status(401).json({ ok: false, error: 'Telegram imzosi tasdiqlanmadi.' });
       return;
     }
     res.json({
       ok: true,
-      configured: true,
-      user: {
-        telegramId: String(verified.user.id),
-        firstName: verified.user.first_name || '',
-        lastName: verified.user.last_name || '',
-        username: verified.user.username || '',
-        photoUrl: verified.user.photo_url || '',
-      },
+      telegramUser: verified.user,
+      authDate: verified.authDate,
       startParam: verified.startParam,
+      isAdmin: isTelegramAdmin(verified.user.id),
     });
   });
 
   app.get('/api/auth/me', requireTelegramAuth, (req: AuthedRequest, res) => {
+    const u = req.tgUser!;
     res.json({
       ok: true,
-      profile: serializePublicUser(req.tgUser!),
+      profile: serializePublicUser(u),
+      preferences: {
+        preferredTrackId: u.preferredTrackId ?? null,
+        musicMuted: Boolean(u.musicMuted),
+        musicVolume: typeof u.musicVolume === 'number' ? u.musicVolume : 0.55,
+        language: u.language || 'uz',
+      },
       isAdmin: Boolean(req.tgIsAdmin),
     });
   });
 
   app.post('/api/auth/logout', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // ---- User Preferences (Persisted in PostgreSQL) ----
+  app.get('/api/preferences', requireTelegramAuth, (req: AuthedRequest, res) => {
+    const u = req.tgUser!;
+    res.json({
+      preferences: {
+        preferredTrackId: u.preferredTrackId ?? null,
+        musicMuted: Boolean(u.musicMuted),
+        musicVolume: typeof u.musicVolume === 'number' ? u.musicVolume : 0.55,
+        language: u.language || 'uz',
+      },
+    });
+  });
+
+  app.patch('/api/preferences', requireTelegramAuth, async (req: AuthedRequest, res) => {
+    const parsed = preferencesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Sozlamalar noto'g'ri." });
+      return;
+    }
+    const u = req.tgUser!;
+    const db = getDb();
+    if (parsed.data.preferredTrackId !== undefined) {
+      const tid = parsed.data.preferredTrackId;
+      if (tid === null || tid === 'builtin' || db.musicTracks.some((t) => t.id === tid)) {
+        u.preferredTrackId = tid;
+      } else {
+        u.preferredTrackId = null;
+      }
+    }
+    if (typeof parsed.data.musicMuted === 'boolean') u.musicMuted = parsed.data.musicMuted;
+    if (typeof parsed.data.musicVolume === 'number') {
+      u.musicVolume = Math.max(0, Math.min(1, parsed.data.musicVolume));
+    }
+    if (parsed.data.language) u.language = parsed.data.language;
+    u.updatedAt = new Date().toISOString();
+
+    try {
+      await saveUser(u);
+      res.json({
+        ok: true,
+        preferences: {
+          preferredTrackId: u.preferredTrackId ?? null,
+          musicMuted: Boolean(u.musicMuted),
+          musicVolume: typeof u.musicVolume === 'number' ? u.musicVolume : 0.55,
+          language: u.language || 'uz',
+        },
+      });
+    } catch (err) {
+      console.error('[DB] Failed to save user preferences:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Sozlamalarni saqlab bo‘lmadi.' });
+    }
   });
 
   // ---- Users / Leaderboard / Referrals ----
@@ -1216,38 +1295,47 @@ async function startServer() {
         (u) => !u.isBlocked && (u.referralCode === clean || u.telegramId === clean),
       ) ||
       null;
-    res.json({ user: found && !found.isBlocked ? serializePublicUser(found) : null });
+    if (!found || found.isBlocked) {
+      res.status(404).json({ user: null });
+      return;
+    }
+    res.json({ user: serializePublicUser(found) });
   });
 
-  // Users may ONLY update their displayName — NEVER telegramId or verified username!
-  app.patch('/api/users/me', requireTelegramAuth, (req: AuthedRequest, res) => {
+  // Users may ONLY edit their displayName — NEVER telegramId or verified Telegram username!
+  app.patch('/api/users/me', requireTelegramAuth, async (req: AuthedRequest, res) => {
     const parsed = updateProfileSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Ism bo'sh bo'lishi mumkin emas." });
+      res.status(400).json({ error: "Ism 1 dan 120 gacha belgidan iborat bo'lishi kerak." });
       return;
     }
     const user = req.tgUser!;
     user.displayName = parsed.data.displayName;
     user.updatedAt = new Date().toISOString();
-    saveDb();
-    res.json({ ok: true, profile: serializePublicUser(user) });
+    try {
+      await saveUser(user);
+      res.json({ ok: true, profile: serializePublicUser(user) });
+    } catch (err) {
+      console.error('[DB] Failed to update profile:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Profilni saqlab bo‘lmadi.' });
+    }
   });
 
-  app.post('/api/referrals', requireTelegramAuth, (req: AuthedRequest, res) => {
+  app.post('/api/referrals', requireTelegramAuth, async (req: AuthedRequest, res) => {
     const parsed = referralSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Noto'g'ri taklif kodi." });
       return;
     }
-    recordReferralSafe(parsed.data.inviterCode, req.tgUser!.uid);
+    await recordReferralSafe(parsed.data.inviterCode, req.tgUser!.uid);
     res.json({ ok: true });
   });
 
-  // ---- Wishes (Server-Side Reveal Lock & Max-2 Limit!) ----
-  app.post('/api/wishes/moderate', rateLimit(20, 60_000), (req, res) => {
+  // ---- Wishes (Server-Enforced Reveal Lock & Max-2 Limit) ----
+  app.post('/api/wishes/moderate', rateLimit(60, 60_000), (req, res) => {
     const parsed = moderateSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ allowed: false, error: 'Xabar matni 1 dan 800 tagacha belgidan iborat bo‘lishi kerak.' });
+      res.status(400).json({ allowed: false, error: "Matn bo'sh yoki juda uzun." });
       return;
     }
     const check = isTextClean(parsed.data.text);
@@ -1259,17 +1347,20 @@ async function startServer() {
   });
 
   app.get('/api/wishes/remaining/:recipientId', requireTelegramAuth, (req: AuthedRequest, res) => {
-    const db = getDb();
     const senderId = req.tgUser!.uid;
-    const recipientId = String(req.params.recipientId || '');
+    const recipientId = String(req.params.recipientId || '').trim();
+    const db = getDb();
     const slot1 = Boolean(db.wishes[`${senderId}__${recipientId}__1`]);
     const slot2 = Boolean(db.wishes[`${senderId}__${recipientId}__2`]);
     const used = (slot1 ? 1 : 0) + (slot2 ? 1 : 0);
-    const nextSlot = !slot1 ? 1 : !slot2 ? 2 : null;
-    res.json({ used, remaining: Math.max(0, 2 - used), nextSlot });
+    res.json({
+      used,
+      remaining: Math.max(0, 2 - used),
+      nextSlot: !slot1 ? 1 : !slot2 ? 2 : null,
+    });
   });
 
-  app.post('/api/wishes', requireTelegramAuth, rateLimit(25, 60_000), (req: AuthedRequest, res) => {
+  app.post('/api/wishes', requireTelegramAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
     const sender = req.tgUser!;
     if (sender.isBlocked) {
       res.status(403).json({ error: 'Hisobingiz bloklangan.' });
@@ -1312,26 +1403,30 @@ async function startServer() {
 
     const wishId = `${sender.uid}__${recipient.uid}__${slot}`;
     const now = new Date().toISOString();
-    db.wishes[wishId] = {
-      id: wishId,
-      senderId: sender.uid,
-      recipientId: recipient.uid,
-      slot,
-      senderDisplayName: effectiveDisplayName.slice(0, 120),
-      senderUsername: effectiveUsername,
-      identityType: identityType === 'username' && sender.username ? 'username' : 'name',
-      recipientDisplayName: recipient.displayName,
-      wishText,
-      status: 'active',
-      createdAt: now,
-    };
-    recipient.receivedCount += 1;
-    recipient.updatedAt = now;
-    sender.sentCount += 1;
-    sender.updatedAt = now;
-    saveDb();
 
-    res.json({ ok: true, wishId, slot });
+    try {
+      await saveWishAndCounters(
+        {
+          id: wishId,
+          senderId: sender.uid,
+          recipientId: recipient.uid,
+          slot,
+          senderDisplayName: effectiveDisplayName.slice(0, 120),
+          senderUsername: effectiveUsername,
+          identityType: identityType === 'username' && sender.username ? 'username' : 'name',
+          recipientDisplayName: recipient.displayName,
+          wishText,
+          status: 'active',
+          createdAt: now,
+        },
+        sender,
+        recipient,
+      );
+      res.json({ ok: true, wishId, slot });
+    } catch (err) {
+      console.error('[DB] Failed to save wish:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Tilakni ma'lumotlar bazasiga saqlab bo'lmadi." });
+    }
   });
 
   app.get('/api/wishes/received', requireTelegramAuth, (req: AuthedRequest, res) => {
@@ -1371,7 +1466,7 @@ async function startServer() {
     res.json({ wishes: list });
   });
 
-  app.post('/api/wishes/:wishId/report', requireTelegramAuth, (req: AuthedRequest, res) => {
+  app.post('/api/wishes/:wishId/report', requireTelegramAuth, async (req: AuthedRequest, res) => {
     const parsed = reportWishSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Shikoyat sababi kamida 3 belgidan iborat bo'lishi kerak." });
@@ -1384,17 +1479,23 @@ async function startServer() {
       return;
     }
     const id = `rep_${Date.now()}_${req.tgUser!.telegramId}`;
-    db.reports[id] = {
-      id,
-      wishId: wish.id,
-      reporterId: req.tgUser!.uid,
-      reason: parsed.data.reason,
-      status: 'open',
-      createdAt: new Date().toISOString(),
-    };
-    wish.status = 'reported';
-    saveDb();
-    res.json({ ok: true });
+    try {
+      await saveReport(
+        {
+          id,
+          wishId: wish.id,
+          reporterId: req.tgUser!.uid,
+          reason: parsed.data.reason,
+          status: 'open',
+          createdAt: new Date().toISOString(),
+        },
+        wish,
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to save report:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Shikoyatni saqlab bo‘lmadi.' });
+    }
   });
 
   // ---- Real-Time 3D Tree Gifts ----
@@ -1403,7 +1504,7 @@ async function startServer() {
     res.json({ gifts: getSortedTreeGifts() });
   });
 
-  app.post('/api/tree-gifts', requireTelegramAuth, rateLimit(20, 60_000), (req: AuthedRequest, res) => {
+  app.post('/api/tree-gifts', requireTelegramAuth, rateLimit(20, 60_000), async (req: AuthedRequest, res) => {
     const sender = req.tgUser!;
     if (sender.isBlocked) {
       res.status(403).json({ error: 'Hisobingiz bloklangan.' });
@@ -1462,29 +1563,35 @@ async function startServer() {
       slotIndex,
       createdAt: new Date().toISOString(),
     };
-    db.treeGifts[giftDocId] = gift;
-    saveDb();
 
-    // Real-time push to ALL connected Mini App clients!
-    broadcastEvent('tree_gifts', { gifts: getSortedTreeGifts(), addedGiftId: giftDocId });
-    res.json({ ok: true, gift });
-  });
-
-  app.delete('/api/admin/tree-gifts/:giftId', requireTelegramAdmin, (req: AuthedRequest, res) => {
-    const db = getDb();
-    const id = String(req.params.giftId || '');
-    if (!db.treeGifts[id]) {
-      res.status(404).json({ error: "Sovg'a topilmadi." });
-      return;
+    try {
+      await saveTreeGift(gift);
+      broadcastEvent('tree_gifts', { gifts: getSortedTreeGifts(), addedGiftId: giftDocId });
+      res.json({ ok: true, gift });
+    } catch (err) {
+      console.error('[DB] Failed to save tree gift:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Sovg'ani saqlab bo'lmadi." });
     }
-    delete db.treeGifts[id];
-    saveDb();
-    addAuditLog(req.tgUser!.uid, 'DELETE_TREE_GIFT', id);
-    broadcastEvent('tree_gifts', { gifts: getSortedTreeGifts(), deletedGiftId: id });
-    res.json({ ok: true });
   });
 
-  // ---- Future Letters (Server-Side Lock Until 2028) ----
+  app.delete('/api/admin/tree-gifts/:giftId', requireTelegramAdmin, async (req: AuthedRequest, res) => {
+    const id = String(req.params.giftId || '');
+    try {
+      const removed = await deleteTreeGiftRecord(id);
+      if (!removed) {
+        res.status(404).json({ error: "Sovg'a topilmadi." });
+        return;
+      }
+      await addAuditLog(req.tgUser!.uid, 'DELETE_TREE_GIFT', id);
+      broadcastEvent('tree_gifts', { gifts: getSortedTreeGifts(), deletedGiftId: id });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to delete tree gift:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Sovg'ani o'chirib bo'lmadi." });
+    }
+  });
+
+  // ---- Future Letters (Strictly Locked Until 2028) ----
   app.get('/api/future-letter', requireTelegramAuth, (req: AuthedRequest, res) => {
     const db = getDb();
     const letter = db.futureLetters[req.tgUser!.uid];
@@ -1492,7 +1599,7 @@ async function startServer() {
       res.json({ letter: null });
       return;
     }
-    const unlocked = Date.now() >= Date.parse(letter.unlockAt) || Boolean(req.tgIsAdmin);
+    const unlocked = Date.now() >= Date.parse(letter.unlockAt);
     res.json({
       letter: {
         id: letter.id,
@@ -1506,7 +1613,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/future-letter', requireTelegramAuth, (req: AuthedRequest, res) => {
+  app.put('/api/future-letter', requireTelegramAuth, async (req: AuthedRequest, res) => {
     const parsed = futureLetterSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Sarlavha va kamida 5 belgidan iborat maktub matnini kiriting." });
@@ -1515,17 +1622,21 @@ async function startServer() {
     const db = getDb();
     const now = new Date().toISOString();
     const unlockAt = db.settings.futureLetterUnlockAt;
-    db.futureLetters[req.tgUser!.uid] = {
-      id: req.tgUser!.uid,
-      userId: req.tgUser!.uid,
-      title: parsed.data.title,
-      letterText: parsed.data.letterText,
-      unlockAt,
-      createdAt: now,
-      updatedAt: now,
-    };
-    saveDb();
-    res.json({ ok: true, unlockAt });
+    try {
+      await saveFutureLetterRecord({
+        id: req.tgUser!.uid,
+        userId: req.tgUser!.uid,
+        title: parsed.data.title,
+        letterText: parsed.data.letterText,
+        unlockAt,
+        createdAt: now,
+        updatedAt: now,
+      });
+      res.json({ ok: true, unlockAt });
+    } catch (err) {
+      console.error('[DB] Failed to save future letter:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Maktubni saqlab bo‘lmadi.' });
+    }
   });
 
   // ---- Daily Activities ----
@@ -1537,24 +1648,25 @@ async function startServer() {
     res.json({ completedKeys: keys });
   });
 
-  app.post('/api/activities/:key', requireTelegramAuth, (req: AuthedRequest, res) => {
+  app.post('/api/activities/:key', requireTelegramAuth, async (req: AuthedRequest, res) => {
     const key = String(req.params.key || '').trim();
     if (!/^[a-zA-Z0-9_-]{2,64}$/.test(key)) {
       res.status(400).json({ error: 'Invalid activity key' });
       return;
     }
-    const db = getDb();
     const id = `${req.tgUser!.uid}__${key}`;
-    if (!db.dailyProgress[id]) {
-      db.dailyProgress[id] = {
+    try {
+      await saveDailyProgressRecord({
         id,
         userId: req.tgUser!.uid,
         activityKey: key,
         completedAt: new Date().toISOString(),
-      };
-      saveDb();
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to save activity:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Vazifani saqlab bo‘lmadi.' });
     }
-    res.json({ ok: true });
   });
 
   // ---- Public Settings & Admin Management ----
@@ -1589,6 +1701,7 @@ async function startServer() {
       reports,
       auditLogs: db.auditLogs.slice(0, 50),
       settings: db.settings,
+      storage: getStorageStatus(),
       stats: {
         totalUsers: profiles.length,
         activeUsers: profiles.filter((p) => !p.isBlocked && (p.sentCount > 0 || p.receivedCount > 0))
@@ -1600,7 +1713,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/users/:uid/block', requireTelegramAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/users/:uid/block', requireTelegramAdmin, async (req: AuthedRequest, res) => {
     const parsed = blockUserSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid payload' });
@@ -1614,40 +1727,50 @@ async function startServer() {
     }
     target.isBlocked = parsed.data.isBlocked;
     target.updatedAt = new Date().toISOString();
-    saveDb();
-    addAuditLog(
-      req.tgUser!.uid,
-      parsed.data.isBlocked ? 'BLOCK_USER' : 'UNBLOCK_USER',
-      target.uid,
-    );
-    res.json({ ok: true });
+    try {
+      await saveUser(target);
+      await addAuditLog(
+        req.tgUser!.uid,
+        parsed.data.isBlocked ? 'BLOCK_USER' : 'UNBLOCK_USER',
+        target.uid,
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to update block flag:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Foydalanuvchi holatini saqlab bo‘lmadi.' });
+    }
   });
 
-  app.delete('/api/admin/wishes/:wishId', requireTelegramAdmin, (req: AuthedRequest, res) => {
-    const db = getDb();
+  app.delete('/api/admin/wishes/:wishId', requireTelegramAdmin, async (req: AuthedRequest, res) => {
     const wishId = String(req.params.wishId || '');
     const reportId = typeof req.query.reportId === 'string' ? req.query.reportId : undefined;
-    delete db.wishes[wishId];
-    if (reportId && db.reports[reportId]) {
-      db.reports[reportId].status = 'resolved';
+    try {
+      const deleted = await deleteWishAndAdjustCounters(wishId, reportId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Tilak topilmadi.' });
+        return;
+      }
+      await addAuditLog(req.tgUser!.uid, 'DELETE_WISH', wishId);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to delete wish:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Tilakni o'chirib bo'lmadi." });
     }
-    saveDb();
-    addAuditLog(req.tgUser!.uid, 'DELETE_WISH', wishId);
-    res.json({ ok: true });
   });
 
-  app.post('/api/admin/reports/:reportId/dismiss', requireTelegramAdmin, (req: AuthedRequest, res) => {
-    const db = getDb();
-    const rep = db.reports[String(req.params.reportId || '')];
-    if (rep) {
-      rep.status = 'dismissed';
-      saveDb();
-      addAuditLog(req.tgUser!.uid, 'DISMISS_REPORT', rep.id);
+  app.post('/api/admin/reports/:reportId/dismiss', requireTelegramAdmin, async (req: AuthedRequest, res) => {
+    const reportId = String(req.params.reportId || '');
+    try {
+      await updateReportStatus(reportId, 'dismissed');
+      await addAuditLog(req.tgUser!.uid, 'DISMISS_REPORT', reportId);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[DB] Failed to dismiss report:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Shikoyatni yopib bo‘lmadi.' });
     }
-    res.json({ ok: true });
   });
 
-  app.put('/api/admin/settings', requireTelegramAdmin, (req: AuthedRequest, res) => {
+  app.put('/api/admin/settings', requireTelegramAdmin, async (req: AuthedRequest, res) => {
     const parsed = settingsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Sozlamalar formati noto'g'ri." });
@@ -1660,154 +1783,271 @@ async function startServer() {
       return;
     }
     const db = getDb();
-    db.settings = {
+    const nextSettings = {
+      ...db.settings,
       revealAt: rDate.toISOString(),
       futureLetterUnlockAt: fDate.toISOString(),
       announcementUz: parsed.data.announcementUz.trim().slice(0, 500),
       updatedAt: new Date().toISOString(),
     };
-    saveDb();
-    addAuditLog(req.tgUser!.uid, 'UPDATE_SETTINGS', 'global', db.settings.announcementUz.slice(0, 120));
-    broadcastEvent('settings', { settings: db.settings });
-    res.json({ ok: true, settings: db.settings });
+    try {
+      await saveSettingsRecord(nextSettings);
+      await addAuditLog(
+        req.tgUser!.uid,
+        'UPDATE_SETTINGS',
+        'global',
+        nextSettings.announcementUz.slice(0, 120),
+      );
+      broadcastEvent('settings', { settings: nextSettings });
+      res.json({ ok: true, settings: nextSettings });
+    } catch (err) {
+      console.error('[DB] Failed to save settings:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Sozlamalarni saqlab bo‘lmadi.' });
+    }
   });
 
-  // ---- Music Endpoints ----
+  // ---- Music Endpoints (Public Playlist + PostgreSQL Streaming + Admin CRUD) ----
   app.get('/api/music/active', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getActiveMusicPayload());
   });
 
-  app.get('/api/music/stream/:trackId', (req, res) => {
+  app.get('/api/music/playlist', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getActiveMusicPayload());
+  });
+
+  app.get('/api/music/stream/:trackId', async (req, res) => {
     const trackId = String(req.params.trackId || '');
     if (!isValidTrackId(trackId)) {
       res.status(400).json({ error: 'Invalid track id' });
       return;
     }
-    const state = loadMusicState();
-    const track = state.tracks.find((t) => t.id === trackId);
+    const db = getDb();
+    const track = db.musicTracks.find((t) => t.id === trackId);
     if (!track) {
       res.status(404).json({ error: 'Track not found' });
       return;
     }
-    const filePath = resolveMusicFile(track.fileName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'Audio file missing' });
+    if (track.sourceType === 'url' && track.audioUrl) {
+      res.redirect(302, track.audioUrl);
       return;
     }
 
-    const stat = fs.statSync(filePath);
-    const total = stat.size;
-    res.setHeader('Content-Type', track.mimeType || 'audio/mpeg');
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('ETag', `"${track.id}-${total}"`);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-
-    const range = req.headers.range;
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      if (match) {
-        const start = match[1] ? parseInt(match[1], 10) : 0;
-        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-        if (start >= 0 && start <= end && end < total) {
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-          res.setHeader('Content-Length', String(end - start + 1));
-          fs.createReadStream(filePath, { start, end }).pipe(res);
-          return;
-        }
+    try {
+      const bin = await loadMusicBinary(track);
+      if (!bin) {
+        res.status(404).json({ error: 'Audio data missing' });
+        return;
       }
-      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
-      return;
-    }
 
-    res.setHeader('Content-Length', String(total));
-    fs.createReadStream(filePath).pipe(res);
+      const total = bin.buffer.length;
+      res.setHeader('Content-Type', bin.mimeType || 'audio/mpeg');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('ETag', `"${track.id}-${total}"`);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (match) {
+          const start = match[1] ? parseInt(match[1], 10) : 0;
+          const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+          if (start >= 0 && start <= end && end < total) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            res.end(bin.buffer.subarray(start, end + 1));
+            return;
+          }
+        }
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.end(bin.buffer);
+    } catch (err) {
+      console.error('[MUSIC] Stream failed:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to stream audio' });
+    }
   });
 
   app.get('/api/admin/music', requireTelegramAdmin, (_req, res) => {
-    const state = loadMusicState();
+    const db = getDb();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      activeTrackId: state.activeTrackId,
-      version: state.version,
-      updatedAt: state.updatedAt,
-      tracks: state.tracks.map(formatTrackResponse),
+      activeTrackId: db.settings.activeMusicId,
+      version: db.settings.musicVersion,
+      updatedAt: db.settings.updatedAt,
+      tracks: db.musicTracks.map(formatTrackResponse),
       telegramAdminsConfigured: getBotStatus().adminIdsConfigured,
+      storageEngine: getStorageStatus().engine,
     });
   });
 
-  app.post('/api/admin/music/activate', requireTelegramAdmin, (req: AuthedRequest, res) => {
-    const parsed = activateMusicSchema.safeParse(req.body);
+  app.post('/api/admin/music/url', requireTelegramAdmin, async (req: AuthedRequest, res) => {
+    const parsed = addMusicUrlSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ ok: false, error: "Noto'g'ri musiqa identifikatori." });
+      res.status(400).json({ ok: false, error: "Musiqa nomi va to'g'ri audio URL kiriting." });
       return;
     }
-    const state = loadMusicState();
-    const targetId = parsed.data.trackId;
-    if (targetId !== null) {
-      if (!isValidTrackId(targetId) || !state.tracks.some((t) => t.id === targetId)) {
-        res.status(404).json({ ok: false, error: 'Musiqa topilmadi.' });
-        return;
-      }
+    const urlCheck = validateExternalAudioUrl(parsed.data.url);
+    if (!urlCheck.ok) {
+      res.status(400).json({ ok: false, error: urlCheck.error });
+      return;
     }
-    state.activeTrackId = targetId;
-    state.version += 1;
-    state.updatedAt = new Date().toISOString();
-    saveMusicState(state);
 
-    const activeTrack = targetId ? state.tracks.find((t) => t.id === targetId) || null : null;
-    addAuditLog(
-      req.tgUser!.uid,
-      targetId ? 'UPDATE_MUSIC' : 'RESET_MUSIC',
-      targetId || 'builtin',
-      activeTrack?.name || 'Standart Yangi yil instrumental',
-    );
-    broadcastEvent('music', getActiveMusicPayload());
+    const id = `trk_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const track: DbMusicTrack = {
+      id,
+      name: sanitizeTrackName(parsed.data.name),
+      fileName: '',
+      mimeType: 'audio/mpeg',
+      sizeBytes: 0,
+      source: 'admin_web',
+      sourceType: 'url',
+      audioUrl: urlCheck.url,
+      createdAt: now,
+    };
 
-    res.json({
-      ok: true,
-      activeTrack: activeTrack ? formatTrackResponse(activeTrack) : null,
-      activeTrackId: state.activeTrackId,
-      version: state.version,
-      updatedAt: state.updatedAt,
-    });
+    try {
+      await insertMusicTrack(track, null);
+      const db = getDb();
+      const nextSettings = {
+        ...db.settings,
+        activeMusicId: parsed.data.activateImmediately ? track.id : db.settings.activeMusicId,
+        musicVersion: db.settings.musicVersion + 1,
+        updatedAt: now,
+      };
+      await saveSettingsRecord(nextSettings);
+      await addAuditLog(req.tgUser!.uid, 'ADD_MUSIC_URL', track.id, track.name);
+      broadcastEvent('music', getActiveMusicPayload());
+
+      res.json({
+        ok: true,
+        track: formatTrackResponse(track),
+        activeTrackId: nextSettings.activeMusicId,
+        version: nextSettings.musicVersion,
+        updatedAt: nextSettings.updatedAt,
+      });
+    } catch (err) {
+      console.error('[MUSIC] Failed to add URL track:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: "Audio havolani saqlab bo'lmadi." });
+    }
   });
 
-  app.delete('/api/admin/music/:trackId', requireTelegramAdmin, (req: AuthedRequest, res) => {
+  app.patch('/api/admin/music/:trackId', requireTelegramAdmin, async (req: AuthedRequest, res) => {
     const trackId = String(req.params.trackId || '');
     if (!isValidTrackId(trackId)) {
       res.status(400).json({ ok: false, error: "Noto'g'ri track ID." });
       return;
     }
-    const state = loadMusicState();
-    const idx = state.tracks.findIndex((t) => t.id === trackId);
-    if (idx === -1) {
-      res.status(404).json({ ok: false, error: 'Musiqa topilmadi.' });
+    const parsed = renameMusicSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Musiqa nomi 1–100 belgi oralig‘ida bo‘lishi kerak.' });
       return;
     }
-    const [removed] = state.tracks.splice(idx, 1);
-    const filePath = resolveMusicFile(removed.fileName);
-    if (filePath && fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch (err) {
-        console.warn('Could not remove audio file:', err);
+    try {
+      const updated = await renameMusicTrack(trackId, sanitizeTrackName(parsed.data.name));
+      if (!updated) {
+        res.status(404).json({ ok: false, error: 'Musiqa topilmadi.' });
+        return;
+      }
+      const db = getDb();
+      await saveSettingsRecord({
+        ...db.settings,
+        musicVersion: db.settings.musicVersion + 1,
+        updatedAt: new Date().toISOString(),
+      });
+      await addAuditLog(req.tgUser!.uid, 'RENAME_MUSIC', trackId, updated.name);
+      broadcastEvent('music', getActiveMusicPayload());
+      res.json({ ok: true, track: formatTrackResponse(updated) });
+    } catch (err) {
+      console.error('[MUSIC] Failed to rename track:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: "Nomni yangilab bo'lmadi." });
+    }
+  });
+
+  app.post('/api/admin/music/activate', requireTelegramAdmin, async (req: AuthedRequest, res) => {
+    const parsed = activateMusicSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: "Noto'g'ri musiqa identifikatori." });
+      return;
+    }
+    const db = getDb();
+    const targetId = parsed.data.trackId;
+    if (targetId !== null) {
+      if (!isValidTrackId(targetId) || !db.musicTracks.some((t) => t.id === targetId)) {
+        res.status(404).json({ ok: false, error: 'Musiqa topilmadi.' });
+        return;
       }
     }
-    if (state.activeTrackId === trackId) state.activeTrackId = null;
-    state.version += 1;
-    state.updatedAt = new Date().toISOString();
-    saveMusicState(state);
-    addAuditLog(req.tgUser!.uid, 'DELETE_MUSIC', trackId, removed.name);
-    broadcastEvent('music', getActiveMusicPayload());
 
-    res.json({
-      ok: true,
-      activeTrackId: state.activeTrackId,
-      version: state.version,
-      updatedAt: state.updatedAt,
-    });
+    const nextSettings = {
+      ...db.settings,
+      activeMusicId: targetId,
+      musicVersion: db.settings.musicVersion + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await saveSettingsRecord(nextSettings);
+      const activeTrack = targetId ? db.musicTracks.find((t) => t.id === targetId) || null : null;
+      await addAuditLog(
+        req.tgUser!.uid,
+        targetId ? 'UPDATE_MUSIC' : 'RESET_MUSIC',
+        targetId || 'builtin',
+        activeTrack?.name || 'Standart Yangi yil instrumental',
+      );
+      broadcastEvent('music', getActiveMusicPayload());
+
+      res.json({
+        ok: true,
+        activeTrack: activeTrack ? formatTrackResponse(activeTrack) : null,
+        activeTrackId: nextSettings.activeMusicId,
+        version: nextSettings.musicVersion,
+        updatedAt: nextSettings.updatedAt,
+      });
+    } catch (err) {
+      console.error('[MUSIC] Failed to activate track:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: "Musiqani almashtirib bo'lmadi." });
+    }
+  });
+
+  app.delete('/api/admin/music/:trackId', requireTelegramAdmin, async (req: AuthedRequest, res) => {
+    const trackId = String(req.params.trackId || '');
+    if (!isValidTrackId(trackId)) {
+      res.status(400).json({ ok: false, error: "Noto'g'ri track ID." });
+      return;
+    }
+    try {
+      const removed = await deleteMusicTrackRecord(trackId);
+      if (!removed) {
+        res.status(404).json({ ok: false, error: 'Musiqa topilmadi.' });
+        return;
+      }
+      const db = getDb();
+      const nextSettings = {
+        ...db.settings,
+        activeMusicId: db.settings.activeMusicId === trackId ? null : db.settings.activeMusicId,
+        musicVersion: db.settings.musicVersion + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      await saveSettingsRecord(nextSettings);
+      await addAuditLog(req.tgUser!.uid, 'DELETE_MUSIC', trackId, removed.name);
+      broadcastEvent('music', getActiveMusicPayload());
+
+      res.json({
+        ok: true,
+        activeTrackId: nextSettings.activeMusicId,
+        version: nextSettings.musicVersion,
+        updatedAt: nextSettings.updatedAt,
+      });
+    } catch (err) {
+      console.error('[MUSIC] Failed to delete track:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: "Musiqani o'chirib bo'lmadi." });
+    }
   });
 
   // ---- Telegram Webhook Endpoint ----
@@ -1823,12 +2063,18 @@ async function startServer() {
       }
     }
 
+    // Strict single-mode guard: ignore webhook hits if currently running polling
+    if (getBotStatus().mode === 'polling' && !isWebhookModeActive()) {
+      res.json({ ok: true, ignored: 'polling_mode' });
+      return;
+    }
+
     try {
       await handleTelegramUpdate(req.body as Record<string, unknown>);
       res.json({ ok: true });
     } catch (err) {
-      console.error('Telegram webhook processing error:', err);
-      res.json({ ok: true }); // Always acknowledge Telegram so retries don't pile up
+      console.error('[TG] Webhook processing error:', err instanceof Error ? err.message : err);
+      res.json({ ok: true });
     }
   });
 
@@ -1840,7 +2086,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -1848,15 +2094,14 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`00:00 — Magic New Year server listening on http://0.0.0.0:${PORT}`);
-    // Automatically connect Telegram bot (getMe, menus, webhook/polling self-healing)
+    console.log(`[SERVER] 00:00 — Magic New Year listening on http://0.0.0.0:${PORT}`);
     bootstrapTelegramBot(handleTelegramUpdate).catch((err) => {
-      console.error('Telegram bootstrap error:', err);
+      console.error('[TG] Bootstrap error:', err instanceof Error ? err.message : err);
     });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('[SERVER] Fatal startup error:', err);
   process.exit(1);
 });

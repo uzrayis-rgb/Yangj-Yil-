@@ -101,15 +101,26 @@ export interface MusicTrackInfo {
   mimeType: string;
   sizeBytes: number;
   source: 'admin_web' | 'telegram_bot';
+  sourceType: 'upload' | 'url';
   url: string;
+  audioUrl?: string | null;
   createdAt: string;
 }
 
 export interface ActiveMusicResponse {
   activeTrack: MusicTrackInfo | null;
+  activeTrackId?: string | null;
+  tracks?: MusicTrackInfo[];
   version: number;
   updatedAt: string | null;
   defaultBuiltin: boolean;
+}
+
+export interface UserPreferences {
+  preferredTrackId: string | null;
+  musicMuted: boolean;
+  musicVolume: number;
+  language: 'uz';
 }
 
 export interface AppSettings {

@@ -1,0 +1,19 @@
+{
+  "users": {},
+  "wishes": {},
+  "futureLetters": {},
+  "referrals": {},
+  "dailyProgress": {},
+  "reports": {},
+  "treeGifts": {},
+  "musicTracks": [],
+  "auditLogs": [],
+  "settings": {
+    "revealAt": "2026-12-31T19:00:00.000Z",
+    "futureLetterUnlockAt": "2027-12-31T19:00:00.000Z",
+    "announcementUz": "",
+    "activeMusicId": null,
+    "musicVersion": 1,
+    "updatedAt": "2026-12-19T05:24:09.831Z"
+  }
+}

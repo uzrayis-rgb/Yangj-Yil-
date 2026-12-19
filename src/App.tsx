@@ -3,10 +3,13 @@ import {
   ChevronDown,
   ChevronUp,
   Gift,
+  ListMusic,
   Pause,
   Play,
   Send,
   Shield,
+  SkipBack,
+  SkipForward,
   User as UserIcon,
   Volume2,
   VolumeX,
@@ -18,6 +21,7 @@ import {
   fetchAppSettings,
   getPublicProfileByRefOrUid,
   recordReferral,
+  saveUserPreferences,
   signOutTelegram,
   subscribeTreeGifts,
 } from './lib/store.ts';
@@ -26,6 +30,7 @@ import { WinterVillage3D } from './components/WinterVillage3D.tsx';
 import { CountdownOverlay } from './components/CountdownOverlay.tsx';
 import { FireworksCanvas } from './components/FireworksCanvas.tsx';
 import { GiftInspectorCard } from './components/GiftInspectorCard.tsx';
+import { MusicPlayerDrawer } from './components/MusicPlayerDrawer.tsx';
 import { WishesModal } from './components/modals/WishesModal.tsx';
 import { SendWishModal } from './components/modals/SendWishModal.tsx';
 import { LeaderboardModal } from './components/modals/LeaderboardModal.tsx';
@@ -122,10 +127,17 @@ function MagicNewYearApp() {
   const musicStatus = musicSnap.status;
   const [musicMuted, setMusicMuted] = useState(() => winterAudio.isMuted());
   const [musicVolume, setMusicVolume] = useState(() => winterAudio.getVolume());
+  const [musicDrawerOpen, setMusicDrawerOpen] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
   const [force2D, setForce2D] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
   const celebratedRef = useRef(false);
+  const prefTimerRef = useRef<number | null>(null);
+  const pendingPrefPatchRef = useRef<{
+    preferredTrackId?: string | null;
+    musicMuted?: boolean;
+    musicVolume?: number;
+  }>({});
 
   const isRevealed = serverNowMs >= revealAtMs;
   const remainingMs = Math.max(0, revealAtMs - serverNowMs);
@@ -223,6 +235,13 @@ function MagicNewYearApp() {
       setProfile(res.profile);
       setIsAdmin(res.isAdmin);
       setShowTelegramPrompt(false);
+      if (res.preferences) {
+        winterAudio.applyServerPreferences(res.preferences);
+        setMusicMuted(Boolean(res.preferences.musicMuted));
+        setMusicVolume(
+          typeof res.preferences.musicVolume === 'number' ? res.preferences.musicVolume : 0.55,
+        );
+      }
       if (res.startParam) {
         setPendingRefCode((prev) => prev || res.startParam);
       }
@@ -271,26 +290,48 @@ function MagicNewYearApp() {
     await runTelegramAuth();
   }, [runTelegramAuth]);
 
-  // 4. Sync active background music via SSE + polling without repeated downloads
+  // 4. Sync complete music playlist & active track via SSE + polling without restarting playing song
   const syncActiveMusic = useCallback(async () => {
     try {
-      const res = await fetch('/api/music/active', { cache: 'no-store' });
+      const res = await fetch('/api/music/playlist', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as ActiveMusicResponse;
-      if (data.activeTrack) {
-        await winterAudio.syncActiveTrack({
-          id: data.activeTrack.id,
-          name: data.activeTrack.name,
-          url: data.activeTrack.url,
-          version: data.version,
-        });
-      } else {
-        await winterAudio.syncActiveTrack(null);
-      }
+      await winterAudio.syncPlaylist({
+        tracks: Array.isArray(data.tracks) ? data.tracks : data.activeTrack ? [data.activeTrack] : [],
+        adminActiveTrackId: data.activeTrackId ?? data.activeTrack?.id ?? null,
+        version: data.version || 1,
+      });
     } catch {
       // keep currently loaded music silently
     }
   }, []);
+
+  // Persist user music preferences (selected song, mute, volume) to DB when signed in
+  useEffect(() => {
+    if (!profile) {
+      winterAudio.setPreferenceSyncCallback(null);
+      return;
+    }
+    winterAudio.setPreferenceSyncCallback((patch) => {
+      pendingPrefPatchRef.current = { ...pendingPrefPatchRef.current, ...patch };
+      if (prefTimerRef.current !== null) {
+        window.clearTimeout(prefTimerRef.current);
+      }
+      prefTimerRef.current = window.setTimeout(() => {
+        const toSave = { ...pendingPrefPatchRef.current };
+        pendingPrefPatchRef.current = {};
+        prefTimerRef.current = null;
+        saveUserPreferences(toSave).catch(() => undefined);
+      }, 400);
+    });
+    return () => {
+      winterAudio.setPreferenceSyncCallback(null);
+      if (prefTimerRef.current !== null) {
+        window.clearTimeout(prefTimerRef.current);
+        prefTimerRef.current = null;
+      }
+    };
+  }, [profile?.uid]);
 
   useEffect(() => {
     const unsub = winterAudio.subscribeSnapshot((next) => {
@@ -310,15 +351,14 @@ function MagicNewYearApp() {
       es.addEventListener('music', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as ActiveMusicResponse;
-          if (data.activeTrack) {
-            winterAudio.syncActiveTrack({
-              id: data.activeTrack.id,
-              name: data.activeTrack.name,
-              url: data.activeTrack.url,
-              version: data.version,
+          if (Array.isArray(data.tracks)) {
+            winterAudio.syncPlaylist({
+              tracks: data.tracks,
+              adminActiveTrackId: data.activeTrackId ?? data.activeTrack?.id ?? null,
+              version: data.version || 1,
             });
           } else {
-            winterAudio.syncActiveTrack(null);
+            syncActiveMusic();
           }
         } catch {
           syncActiveMusic();
@@ -518,7 +558,20 @@ function MagicNewYearApp() {
         />
       )}
 
-      {/* Collapsible Minimal Bottom Dock (Gifts Shortcut + Audio Controls + 2D/3D) */}
+      {/* Floating Music Selection Drawer */}
+      {musicDrawerOpen && (
+        <MusicPlayerDrawer
+          snapshot={musicSnap}
+          muted={musicMuted}
+          volume={musicVolume}
+          onTogglePlayPause={handleTogglePlayPause}
+          onToggleMute={handleToggleMute}
+          onVolumeChange={handleVolumeChange}
+          onClose={() => setMusicDrawerOpen(false)}
+        />
+      )}
+
+      {/* Collapsible Minimal Bottom Dock (Gifts Shortcut + Audio Playlist Controls + 2D/3D) */}
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center max-w-[calc(100vw-1rem)]">
         <button
           type="button"
@@ -533,7 +586,7 @@ function MagicNewYearApp() {
         </button>
 
         {dockOpen && (
-          <div className="flex items-center gap-2.5 sm:gap-3 px-3.5 sm:px-4 py-2.5 rounded-2xl bg-[#120c2c]/95 border border-white/15 shadow-2xl overflow-x-auto">
+          <div className="flex items-center gap-2 sm:gap-2.5 px-3 sm:px-4 py-2.5 rounded-2xl bg-[#120c2c]/95 border border-white/15 shadow-2xl overflow-x-auto">
             <button
               type="button"
               onClick={() => handleSelectObject('gifts')}
@@ -544,6 +597,19 @@ function MagicNewYearApp() {
             </button>
 
             <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+
+            <button
+              type="button"
+              disabled={musicSnap.playlist.length <= 1}
+              onClick={() => {
+                winterAudio.playSfx('click');
+                winterAudio.prevTrack();
+              }}
+              aria-label="Oldingi qo‘shiq"
+              className="text-[#d4cbe8] hover:text-white disabled:opacity-30 cursor-pointer shrink-0"
+            >
+              <SkipBack className="w-3.5 h-3.5" />
+            </button>
 
             <button
               type="button"
@@ -563,7 +629,37 @@ function MagicNewYearApp() {
                 aria-hidden="true"
               />
               {isMusicPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              <span className="hidden sm:inline">{musicLabel}</span>
+              <span className="hidden md:inline">{musicLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={musicSnap.playlist.length <= 1}
+              onClick={() => {
+                winterAudio.playSfx('click');
+                winterAudio.nextTrack();
+              }}
+              aria-label="Keyingi qo‘shiq"
+              className="text-[#d4cbe8] hover:text-white disabled:opacity-30 cursor-pointer shrink-0"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                winterAudio.playSfx('click');
+                setMusicDrawerOpen((v) => !v);
+              }}
+              aria-label="Musiqa tanlash menyusi"
+              title="Musiqa ro‘yxati"
+              className={`p-1 rounded-lg cursor-pointer shrink-0 transition-colors ${
+                musicDrawerOpen
+                  ? 'bg-[#e2b85b]/25 text-[#f9e19f]'
+                  : 'text-[#d4cbe8] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <ListMusic className="w-4 h-4" />
             </button>
 
             <button
@@ -587,7 +683,7 @@ function MagicNewYearApp() {
               value={musicMuted ? 0 : musicVolume}
               onChange={(e) => handleVolumeChange(Number(e.target.value))}
               aria-label="Musiqa balandligi"
-              className="w-16 sm:w-20 accent-[#e2b85b] cursor-pointer shrink-0"
+              className="w-14 sm:w-20 accent-[#e2b85b] cursor-pointer shrink-0"
             />
 
             <span className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />

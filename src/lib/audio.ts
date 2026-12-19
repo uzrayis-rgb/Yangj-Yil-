@@ -1,13 +1,14 @@
-// Reliable, self-contained & server-synchronized Christmas background music & SFX engine.
-// - Supports dynamic admin-uploaded MP3/M4A/OGG/WAV/AAC/WebM tracks streamed from /api/music/stream/:id
-// - Falls back seamlessly to an original 24-second stereo Christmas music-box + pad WAV Blob
-// - Smooth fade-out / fade-in transitions when administrators change music
-// - Zero unnecessary repeated downloads (tracks active track ID & version)
-// - Persists user Play/Pause, Mute, and Volume settings in localStorage
+// Reliable, server-synchronized Christmas background music playlist & SFX engine.
+// - Supports full playlist: built-in 24s stereo Christmas instrumental + ALL admin uploaded/URL songs
+// - Next / Previous / Direct track selection with smooth fade-out / fade-in transitions
+// - Remembers user's selected song, Play/Pause, Mute, and Volume locally AND via PostgreSQL sync callback
+// - Never restarts audio unnecessarily when navigating between menus or re-syncing same track
+// - Gracefully falls back to built-in instrumental if a remote URL fails to load
 
-const STORAGE_ENABLED = 'magic_ny_music_enabled_v2';
-const STORAGE_MUTED = 'magic_ny_music_muted_v2';
-const STORAGE_VOLUME = 'magic_ny_music_volume_v2';
+const STORAGE_ENABLED = 'magic_ny_music_enabled_v3';
+const STORAGE_MUTED = 'magic_ny_music_muted_v3';
+const STORAGE_VOLUME = 'magic_ny_music_volume_v3';
+const STORAGE_PREFERRED_TRACK = 'magic_ny_music_preferred_track_v3';
 
 export type SoundEffect =
   | 'click'
@@ -29,13 +30,24 @@ export interface ActiveMusicDescriptor {
   name: string;
   url: string;
   version: number;
+  sourceType?: 'upload' | 'url' | 'builtin';
+}
+
+export interface PlaylistItem {
+  id: string; // 'builtin' or track id
+  name: string;
+  url: string; // empty for builtin
+  sourceType: 'builtin' | 'upload' | 'url';
 }
 
 export interface MusicSnapshot {
   status: MusicStatus;
   trackName: string;
-  trackId: string | null;
+  trackId: string; // 'builtin' or track id
   isCustom: boolean;
+  followingAdminDefault: boolean;
+  playlist: PlaylistItem[];
+  adminActiveTrackId: string | null;
 }
 
 function encodeWavFromBuffer(buffer: AudioBuffer): Blob {
@@ -87,6 +99,18 @@ function midiToFreq(midi: number): number {
 }
 
 const DEFAULT_TRACK_NAME = 'Yangi yil instrumental';
+const BUILTIN_ITEM: PlaylistItem = {
+  id: 'builtin',
+  name: DEFAULT_TRACK_NAME,
+  url: '',
+  sourceType: 'builtin',
+};
+
+type PrefListener = (patch: {
+  preferredTrackId?: string | null;
+  musicMuted?: boolean;
+  musicVolume?: number;
+}) => void;
 
 class WinterAudioEngine {
   private sfxCtx: AudioContext | null = null;
@@ -98,10 +122,14 @@ class WinterAudioEngine {
   private muted = false;
   private volume = 0.55;
   private status: MusicStatus = 'idle';
-  private activeTrack: ActiveMusicDescriptor | null = null;
+  private serverTracks: PlaylistItem[] = [];
+  private adminActiveTrackId: string | null = null;
+  private serverVersion = 1;
+  private preferredTrackId: string | null = null; // null = follow admin default, 'builtin' = built-in, or track id
   private loadedTrackKey = '__none__'; // 'builtin' or `${id}@${version}`
   private listeners = new Set<(status: MusicStatus) => void>();
   private snapshotListeners = new Set<(snap: MusicSnapshot) => void>();
+  private prefListener: PrefListener | null = null;
 
   constructor() {
     try {
@@ -113,25 +141,90 @@ class WinterAudioEngine {
       if (savedVol >= 0 && savedVol <= 1 && localStorage.getItem(STORAGE_VOLUME) !== null) {
         this.volume = savedVol;
       }
+      const savedPref = localStorage.getItem(STORAGE_PREFERRED_TRACK);
+      if (savedPref) this.preferredTrackId = savedPref;
     } catch {
       // ignore storage errors
     }
   }
 
+  public setPreferenceSyncCallback(cb: PrefListener | null) {
+    this.prefListener = cb;
+  }
+
+  public applyServerPreferences(prefs: {
+    preferredTrackId?: string | null;
+    musicMuted?: boolean;
+    musicVolume?: number;
+  }) {
+    if (prefs.preferredTrackId !== undefined) {
+      this.preferredTrackId = prefs.preferredTrackId || null;
+      try {
+        if (this.preferredTrackId) localStorage.setItem(STORAGE_PREFERRED_TRACK, this.preferredTrackId);
+        else localStorage.removeItem(STORAGE_PREFERRED_TRACK);
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof prefs.musicMuted === 'boolean') {
+      this.muted = prefs.musicMuted;
+      try {
+        localStorage.setItem(STORAGE_MUTED, this.muted ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof prefs.musicVolume === 'number' && Number.isFinite(prefs.musicVolume)) {
+      this.volume = Math.max(0, Math.min(1, prefs.musicVolume));
+      try {
+        localStorage.setItem(STORAGE_VOLUME, String(this.volume));
+      } catch {
+        // ignore
+      }
+    }
+    if (this.audioEl) {
+      this.audioEl.volume = this.muted ? 0 : this.volume;
+    }
+    this.emitSnapshot();
+  }
+
+  public getPlaylist(): PlaylistItem[] {
+    return [BUILTIN_ITEM, ...this.serverTracks];
+  }
+
+  private resolveCurrentItem(): PlaylistItem {
+    // 1. User's explicit selection (if still valid)
+    if (this.preferredTrackId === 'builtin') return BUILTIN_ITEM;
+    if (this.preferredTrackId) {
+      const found = this.serverTracks.find((t) => t.id === this.preferredTrackId);
+      if (found) return found;
+    }
+    // 2. Otherwise follow admin's active default track
+    if (this.adminActiveTrackId) {
+      const found = this.serverTracks.find((t) => t.id === this.adminActiveTrackId);
+      if (found) return found;
+    }
+    // 3. Always fall back to built-in stereo Christmas instrumental
+    return BUILTIN_ITEM;
+  }
+
   public getSnapshot(): MusicSnapshot {
+    const item = this.resolveCurrentItem();
     return {
       status: this.status,
-      trackName: this.activeTrack?.name || DEFAULT_TRACK_NAME,
-      trackId: this.activeTrack?.id || null,
-      isCustom: Boolean(this.activeTrack),
+      trackName: item.name,
+      trackId: item.id,
+      isCustom: item.sourceType !== 'builtin',
+      followingAdminDefault: this.preferredTrackId === null,
+      playlist: this.getPlaylist(),
+      adminActiveTrackId: this.adminActiveTrackId,
     };
   }
 
   private emit(next: MusicStatus) {
     this.status = next;
     this.listeners.forEach((cb) => cb(next));
-    const snap = this.getSnapshot();
-    this.snapshotListeners.forEach((cb) => cb(snap));
+    this.emitSnapshot();
   }
 
   private emitSnapshot() {
@@ -172,7 +265,7 @@ class WinterAudioEngine {
   }
 
   public getActiveTrackName(): string {
-    return this.activeTrack?.name || DEFAULT_TRACK_NAME;
+    return this.resolveCurrentItem().name;
   }
 
   private getSfxContext(): AudioContext | null {
@@ -298,8 +391,8 @@ class WinterAudioEngine {
     return this.builtinBlobUrl;
   }
 
-  private getTargetTrackKey(): string {
-    return this.activeTrack ? `${this.activeTrack.id}@${this.activeTrack.version}` : 'builtin';
+  private getTargetTrackKey(item: PlaylistItem): string {
+    return item.id === 'builtin' ? 'builtin' : `${item.id}@${this.serverVersion}`;
   }
 
   private attachAudioElement(el: HTMLAudioElement) {
@@ -313,10 +406,10 @@ class WinterAudioEngine {
       }
     });
     el.addEventListener('error', () => {
-      // If custom track fails to load, fall back automatically to built-in instrumental
-      if (this.activeTrack) {
-        console.warn('Custom track failed to load; falling back to built-in Christmas track.');
-        this.activeTrack = null;
+      const current = this.resolveCurrentItem();
+      if (current.id !== 'builtin') {
+        console.warn('[AUDIO] Track failed to load; falling back to built-in instrumental.');
+        this.preferredTrackId = 'builtin';
         this.loadedTrackKey = '__none__';
         this.emitSnapshot();
         if (this.enabled) {
@@ -328,9 +421,9 @@ class WinterAudioEngine {
     });
   }
 
-  private fadeVolume(el: HTMLAudioElement, from: number, to: number, durationMs = 450): Promise<void> {
+  private fadeVolume(el: HTMLAudioElement, from: number, to: number, durationMs = 360): Promise<void> {
     return new Promise((resolve) => {
-      const steps = 12;
+      const steps = 10;
       const stepTime = Math.max(15, Math.floor(durationMs / steps));
       let i = 0;
       const timer = window.setInterval(() => {
@@ -346,7 +439,8 @@ class WinterAudioEngine {
   }
 
   private async ensureMusicElement(): Promise<HTMLAudioElement | null> {
-    const desiredKey = this.getTargetTrackKey();
+    const item = this.resolveCurrentItem();
+    const desiredKey = this.getTargetTrackKey(item);
     if (this.audioEl && this.loadedTrackKey === desiredKey) return this.audioEl;
     if (this.building || typeof window === 'undefined') return this.audioEl;
 
@@ -355,8 +449,8 @@ class WinterAudioEngine {
 
     try {
       let srcUrl: string | null = null;
-      if (this.activeTrack?.url && /^(\/api\/|https?:\/\/)/.test(this.activeTrack.url)) {
-        srcUrl = this.activeTrack.url;
+      if (item.sourceType !== 'builtin' && /^(\/api\/|https?:\/\/)/.test(item.url)) {
+        srcUrl = item.url;
       } else {
         srcUrl = await this.getBuiltinBlobUrl();
       }
@@ -378,7 +472,7 @@ class WinterAudioEngine {
       this.audioEl.volume = this.muted ? 0 : this.volume;
       return this.audioEl;
     } catch (err) {
-      console.error('Background music setup failed:', err);
+      console.error('[AUDIO] Setup failed:', err);
       this.emit('error');
       return null;
     } finally {
@@ -386,33 +480,32 @@ class WinterAudioEngine {
     }
   }
 
-  /**
-   * Synchronizes the active background music from server/Firestore.
-   * Does NOTHING if the exact same track & version is already loaded (no re-download).
-   */
-  public async syncActiveTrack(nextTrack: ActiveMusicDescriptor | null): Promise<void> {
-    const nextKey = nextTrack ? `${nextTrack.id}@${nextTrack.version}` : 'builtin';
-    const currentKey = this.getTargetTrackKey();
-    if (nextKey === currentKey && this.loadedTrackKey !== '__none__') {
+  private async switchToCurrentItem(autoPlay: boolean): Promise<void> {
+    const item = this.resolveCurrentItem();
+    const nextKey = this.getTargetTrackKey(item);
+    if (this.loadedTrackKey === nextKey && this.audioEl) {
+      if (autoPlay && this.status !== 'playing') {
+        await this.startMusic();
+      }
+      this.emitSnapshot();
       return;
     }
 
     const wasPlaying = this.enabled && this.status === 'playing';
-    this.activeTrack = nextTrack;
     this.emitSnapshot();
 
-    // Smooth crossfade when swapping tracks during active playback
-    if (this.audioEl && wasPlaying) {
+    if (this.audioEl && (wasPlaying || autoPlay)) {
       this.transitioning = true;
       try {
-        const startVol = this.muted ? 0 : this.volume;
-        await this.fadeVolume(this.audioEl, startVol, 0, 380);
+        if (wasPlaying) {
+          await this.fadeVolume(this.audioEl, this.muted ? 0 : this.volume, 0, 260);
+        }
         this.audioEl.pause();
         const el = await this.ensureMusicElement();
         if (el) {
           el.volume = 0;
           await el.play();
-          await this.fadeVolume(el, 0, this.muted ? 0 : this.volume, 480);
+          await this.fadeVolume(el, 0, this.muted ? 0 : this.volume, 320);
           this.emit('playing');
         }
       } catch {
@@ -423,10 +516,143 @@ class WinterAudioEngine {
       return;
     }
 
-    // If not currently playing, just reset loaded key so next Play loads the updated track
-    if (this.loadedTrackKey !== nextKey) {
-      this.loadedTrackKey = '__none__';
+    this.loadedTrackKey = '__none__';
+    if (autoPlay && this.enabled) {
+      await this.startMusic();
     }
+  }
+
+  /** Sync complete playlist + admin default track from server (does NOT restart same playing song). */
+  public async syncPlaylist(params: {
+    tracks: Array<{ id: string; name: string; url: string; sourceType?: 'upload' | 'url' }>;
+    adminActiveTrackId: string | null;
+    version: number;
+  }): Promise<void> {
+    const prevKey = this.getTargetTrackKey(this.resolveCurrentItem());
+    const prevId = this.resolveCurrentItem().id;
+    this.serverTracks = params.tracks
+      .filter((t) => t && t.id && t.url)
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        url: t.url,
+        sourceType: t.sourceType === 'url' ? 'url' : 'upload',
+      }));
+    this.adminActiveTrackId = params.adminActiveTrackId;
+    this.serverVersion = params.version || this.serverVersion;
+
+    // If user's saved selection was deleted, fall back to following admin default
+    if (
+      this.preferredTrackId &&
+      this.preferredTrackId !== 'builtin' &&
+      !this.serverTracks.some((t) => t.id === this.preferredTrackId)
+    ) {
+      this.preferredTrackId = null;
+      try {
+        localStorage.removeItem(STORAGE_PREFERRED_TRACK);
+      } catch {
+        // ignore
+      }
+    }
+
+    const nextItem = this.resolveCurrentItem();
+    const nextKey = this.getTargetTrackKey(nextItem);
+    this.emitSnapshot();
+
+    // Only reload audio if the resolved track actually changed!
+    if (nextIdChanged(prevId, nextItem.id) || (prevKey !== nextKey && this.loadedTrackKey !== '__none__')) {
+      if (prevId !== nextItem.id) {
+        await this.switchToCurrentItem(this.status === 'playing');
+      } else {
+        // Same track ID, only metadata/version changed (e.g. title renamed) — keep playing without interruption!
+        this.loadedTrackKey = nextKey;
+      }
+    }
+  }
+
+  /** Backward-compatible single-track sync helper (used by admin actions). */
+  public async syncActiveTrack(nextTrack: ActiveMusicDescriptor | null): Promise<void> {
+    if (nextTrack) {
+      const exists = this.serverTracks.some((t) => t.id === nextTrack.id);
+      const nextTracks = exists
+        ? this.serverTracks.map((t) =>
+            t.id === nextTrack.id
+              ? { ...t, name: nextTrack.name, url: nextTrack.url }
+              : t,
+          )
+        : [
+            {
+              id: nextTrack.id,
+              name: nextTrack.name,
+              url: nextTrack.url,
+              sourceType: nextTrack.sourceType === 'url' ? 'url' : 'upload',
+            } as PlaylistItem,
+            ...this.serverTracks,
+          ];
+      this.preferredTrackId = null;
+      try {
+        localStorage.removeItem(STORAGE_PREFERRED_TRACK);
+      } catch {
+        // ignore
+      }
+      await this.syncPlaylist({
+        tracks: nextTracks.filter((t): t is PlaylistItem & { sourceType: 'upload' | 'url' } => t.sourceType !== 'builtin'),
+        adminActiveTrackId: nextTrack.id,
+        version: nextTrack.version,
+      });
+    } else {
+      this.preferredTrackId = null;
+      try {
+        localStorage.removeItem(STORAGE_PREFERRED_TRACK);
+      } catch {
+        // ignore
+      }
+      await this.syncPlaylist({
+        tracks: this.serverTracks.filter(
+          (t): t is PlaylistItem & { sourceType: 'upload' | 'url' } => t.sourceType !== 'builtin',
+        ),
+        adminActiveTrackId: null,
+        version: this.serverVersion + 1,
+      });
+    }
+  }
+
+  public async selectTrack(trackId: string | null, autoPlay = true): Promise<void> {
+    this.preferredTrackId = trackId;
+    try {
+      if (trackId) localStorage.setItem(STORAGE_PREFERRED_TRACK, trackId);
+      else localStorage.removeItem(STORAGE_PREFERRED_TRACK);
+    } catch {
+      // ignore
+    }
+    this.prefListener?.({ preferredTrackId: trackId });
+    if (autoPlay) {
+      this.enabled = true;
+      try {
+        localStorage.setItem(STORAGE_ENABLED, '1');
+      } catch {
+        // ignore
+      }
+    }
+    await this.switchToCurrentItem(autoPlay);
+  }
+
+  public async nextTrack(): Promise<void> {
+    const list = this.getPlaylist();
+    if (list.length <= 1) return;
+    const currId = this.resolveCurrentItem().id;
+    const idx = list.findIndex((t) => t.id === currId);
+    const next = list[(idx + 1) % list.length];
+    await this.selectTrack(next.id, true);
+  }
+
+  public async prevTrack(): Promise<void> {
+    const list = this.getPlaylist();
+    if (list.length <= 1) return;
+    const currId = this.resolveCurrentItem().id;
+    const idx = list.findIndex((t) => t.id === currId);
+    const prev = list[(idx - 1 + list.length) % list.length];
+    await this.selectTrack(prev.id, true);
   }
 
   public async startMusic(): Promise<void> {
@@ -439,7 +665,7 @@ class WinterAudioEngine {
       await el.play();
       this.emit('playing');
       if (targetVol > 0.05) {
-        this.fadeVolume(el, el.volume, targetVol, 350).catch(() => undefined);
+        this.fadeVolume(el, el.volume, targetVol, 320).catch(() => undefined);
       } else {
         el.volume = targetVol;
       }
@@ -453,7 +679,7 @@ class WinterAudioEngine {
       const startVol = this.audioEl.volume;
       if (startVol > 0.05) {
         this.transitioning = true;
-        this.fadeVolume(this.audioEl, startVol, 0, 220)
+        this.fadeVolume(this.audioEl, startVol, 0, 200)
           .then(() => {
             this.audioEl?.pause();
             if (this.audioEl) this.audioEl.volume = this.muted ? 0 : this.volume;
@@ -501,6 +727,7 @@ class WinterAudioEngine {
     if (this.audioEl) {
       this.audioEl.volume = next ? 0 : this.volume;
     }
+    this.prefListener?.({ musicMuted: next });
   }
 
   public setVolume(vol: number): void {
@@ -517,6 +744,7 @@ class WinterAudioEngine {
     if (this.audioEl) {
       this.audioEl.volume = this.muted ? 0 : this.volume;
     }
+    this.prefListener?.({ musicVolume: this.volume, musicMuted: this.muted });
   }
 
   private playTone(freq: number, dur: number, peak = 0.16, type: OscillatorType = 'sine', delay = 0) {
@@ -592,6 +820,10 @@ class WinterAudioEngine {
         break;
     }
   }
+}
+
+function nextIdChanged(prev: string, next: string): boolean {
+  return prev !== next;
 }
 
 export const winterAudio = new WinterAudioEngine();

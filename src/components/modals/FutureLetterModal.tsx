@@ -31,11 +31,11 @@ export function FutureLetterModal({
   useEffect(() => {
     if (!profile) return;
     setLoading(true);
-    fetchMyFutureLetter(profile.uid, serverNowMs)
+    fetchMyFutureLetter(profile.uid, Date.now())
       .then((item) => setLetter(item))
       .catch(() => setError("Maktub holatini yuklashda xatolik yuz berdi."))
       .finally(() => setLoading(false));
-  }, [profile, serverNowMs]);
+  }, [profile?.uid]);
 
   const handleSave = async () => {
     if (!profile || saving) return;

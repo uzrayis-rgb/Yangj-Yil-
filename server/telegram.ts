@@ -6,9 +6,25 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const WELCOME_IMAGE_FILENAME = 'magic_new_year_welcome_1797643370950.jpg';
-export const WELCOME_IMAGE_DIR = path.resolve(__dirname, '..', 'src', 'assets', 'images');
-export const WELCOME_IMAGE_PATH = path.resolve(WELCOME_IMAGE_DIR, WELCOME_IMAGE_FILENAME);
+function resolveWelcomeImagePaths() {
+  const candidates = [
+    path.resolve(process.cwd(), 'src', 'assets', 'images'),
+    path.resolve(__dirname, '..', 'src', 'assets', 'images'),
+  ];
+  const filename = 'magic_new_year_welcome_1797643370950.jpg';
+  for (const dir of candidates) {
+    const full = path.resolve(dir, filename);
+    if (fs.existsSync(full)) {
+      return { dir, full };
+    }
+  }
+  const fallbackDir = candidates[0];
+  return { dir: fallbackDir, full: path.resolve(fallbackDir, filename) };
+}
+
+const WELCOME_IMG = resolveWelcomeImagePaths();
+export const WELCOME_IMAGE_DIR = WELCOME_IMG.dir;
+export const WELCOME_IMAGE_PATH = WELCOME_IMG.full;
 
 export const WELCOME_CAPTION_UZ = [
   '🎄 YANGI YIL MO‘JIZALARI OLAMIGA XUSH KELIBSIZ! ✨',
@@ -31,8 +47,9 @@ export function escapeHtml(raw: string): string {
   return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+// Support both TELEGRAM_BOT_TOKEN and BOT_TOKEN seamlessly for Render compatibility
 export function getBotToken(): string {
-  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  return (process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN || '').trim();
 }
 
 export function getTelegramAdminIds(): string[] {
@@ -149,9 +166,7 @@ export function buildMainMenuKeyboard(
         web_app: { url: makeUrl() },
       },
     ],
-    [
-      { text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' },
-    ],
+    [{ text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' }],
     [
       { text: '🎁 50 xil Sovg‘alar', web_app: { url: makeUrl('gifts') } },
       { text: '✉️ Tilak yuborish', web_app: { url: makeUrl('send') } },
@@ -258,7 +273,6 @@ export function getBotStatus(): TelegramBotStatus {
 export function getResolvedBotUsername(): string | null {
   if (botState.botUsername) return botState.botUsername;
   const envUser = (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '');
-  // Only accept real Telegram usernames (alphanumeric + underscore, no spaces or emojis)
   if (envUser && /^[a-zA-Z0-9_]{4,64}$/.test(envUser)) {
     return envUser;
   }
@@ -270,12 +284,13 @@ async function tgApi<T = unknown>(
   body?: Record<string, unknown>,
 ): Promise<{ ok: boolean; result?: T; description?: string; error_code?: number }> {
   const token = getBotToken();
-  if (!token) return { ok: false, description: 'TELEGRAM_BOT_TOKEN not configured' };
+  if (!token) return { ok: false, description: 'Bot token not configured' };
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(35_000),
     });
     return (await res.json()) as {
       ok: boolean;
@@ -284,7 +299,8 @@ async function tgApi<T = unknown>(
       error_code?: number;
     };
   } catch (err) {
-    return { ok: false, description: err instanceof Error ? err.message : String(err) };
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, description: msg.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot***') };
   }
 }
 
@@ -305,7 +321,7 @@ export async function sendTelegramMessage(
   }
   const res = await tgApi('sendMessage', payload);
   if (!res.ok) {
-    console.error('Telegram sendMessage error:', res.description);
+    console.error('[TG] sendMessage failed:', res.description);
     botState.lastError = res.description || 'sendMessage failed';
   }
   return res.ok;
@@ -334,26 +350,34 @@ export async function sendTelegramWelcomePhoto(
       const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
         method: 'POST',
         body: form,
+        signal: AbortSignal.timeout(25_000),
       });
       const json = (await response.json()) as { ok?: boolean; description?: string };
       if (json.ok) return true;
-      console.error('Telegram sendPhoto failed:', json.description);
+      console.error('[TG] sendPhoto failed, falling back to sendMessage:', json.description);
       botState.lastError = json.description || 'sendPhoto failed';
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('Telegram sendPhoto exception:', msg);
-    botState.lastError = msg;
+    const safeMsg = (err instanceof Error ? err.message : String(err)).replace(
+      /bot\d+:[A-Za-z0-9_-]+/g,
+      'bot***',
+    );
+    console.error('[TG] sendPhoto exception:', safeMsg);
+    botState.lastError = safeMsg;
   }
 
   return sendTelegramMessage(chatId, caption, replyMarkup);
 }
 
 export async function answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
-  await tgApi('answerCallbackQuery', {
-    callback_query_id: callbackQueryId,
-    text: text ? text.slice(0, 190) : undefined,
-  });
+  try {
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: callbackQueryId,
+      text: text ? text.slice(0, 190) : undefined,
+    });
+  } catch (err) {
+    console.error('[TG] answerCallbackQuery error:', err instanceof Error ? err.message : err);
+  }
 }
 
 export async function downloadTelegramAudioFile(
@@ -361,7 +385,7 @@ export async function downloadTelegramAudioFile(
   maxBytes: number,
 ): Promise<{ buffer: Buffer; filePath: string }> {
   const token = getBotToken();
-  if (!token) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
+  if (!token) throw new Error('Bot token is not configured');
 
   const meta = await tgApi<{ file_path?: string; file_size?: number }>('getFile', {
     file_id: fileId,
@@ -380,23 +404,24 @@ export async function downloadTelegramAudioFile(
     throw new Error('Unexpected Telegram file URL');
   }
 
-  const fileRes = await fetch(downloadUrl);
+  const fileRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(30_000) });
   if (!fileRes.ok) throw new Error(`Telegram file download failed: ${fileRes.status}`);
   const arrBuf = await fileRes.arrayBuffer();
   return { buffer: Buffer.from(arrBuf), filePath };
 }
 
-export async function fetchBotInfo(): Promise<void> {
+export async function fetchBotInfo(): Promise<boolean> {
   const res = await tgApi<{ id: number; username?: string; first_name?: string }>('getMe');
   if (res.ok && res.result) {
     botState.configured = true;
     botState.botUsername = res.result.username || null;
     botState.botDisplayName = res.result.first_name || null;
-    console.log(`Telegram Bot connected: @${botState.botUsername || res.result.first_name}`);
-  } else {
-    botState.lastError = res.description || 'getMe failed';
-    console.warn('Telegram getMe failed:', res.description);
+    console.log(`[TG] Bot connected: @${botState.botUsername || res.result.first_name}`);
+    return true;
   }
+  botState.lastError = res.description || 'getMe failed';
+  console.warn('[TG] getMe failed:', res.description);
+  return false;
 }
 
 export async function refreshWebhookStatus(): Promise<TelegramBotStatus> {
@@ -415,9 +440,12 @@ export async function refreshWebhookStatus(): Promise<TelegramBotStatus> {
 }
 
 export async function registerTelegramWebhook(): Promise<{ ok: boolean; error?: string; url?: string }> {
+  // Strictly ensure polling is stopped BEFORE registering webhook (single mode guarantee)
+  stopTelegramPolling();
+
   const appUrl = getPublicAppUrl();
   if (!appUrl) {
-    return { ok: false, error: 'Public HTTPS APP_URL is not configured.' };
+    return { ok: false, error: 'Public HTTPS APP_URL or RENDER_EXTERNAL_URL is not configured.' };
   }
   const webhookUrl = `${appUrl}/api/telegram/webhook`;
   const payload: Record<string, unknown> = {
@@ -435,11 +463,11 @@ export async function registerTelegramWebhook(): Promise<{ ok: boolean; error?: 
     botState.mode = 'webhook';
     botState.webhookUrl = webhookUrl;
     botState.lastError = null;
-    console.log(`Telegram webhook registered: ${webhookUrl}`);
+    console.log(`[TG] Webhook mode active: ${webhookUrl}`);
     return { ok: true, url: webhookUrl };
   }
   botState.lastError = res.description || 'setWebhook failed';
-  console.error('Telegram setWebhook failed:', res.description);
+  console.error('[TG] setWebhook failed:', res.description);
   return { ok: false, error: res.description };
 }
 
@@ -475,6 +503,9 @@ let lastUpdateOffset = 0;
 export function stopTelegramPolling() {
   pollingAbort = true;
   pollingActive = false;
+  if (botState.mode === 'polling') {
+    botState.mode = 'idle';
+  }
 }
 
 export async function startTelegramPolling(
@@ -483,10 +514,15 @@ export async function startTelegramPolling(
   if (pollingActive) return;
   pollingActive = true;
   pollingAbort = false;
-  botState.mode = 'polling';
-  await tgApi('deleteWebhook', { drop_pending_updates: false });
+
+  // Strictly remove any existing webhook BEFORE starting polling so there is ZERO conflict
+  const delRes = await tgApi('deleteWebhook', { drop_pending_updates: false });
+  if (!delRes.ok) {
+    console.warn('[TG] deleteWebhook warning before polling:', delRes.description);
+  }
   botState.webhookUrl = null;
-  console.log('Telegram Bot started in long-polling mode.');
+  botState.mode = 'polling';
+  console.log('[TG] Long-polling mode active (webhook cleared).');
 
   const loop = async () => {
     while (!pollingAbort) {
@@ -497,9 +533,9 @@ export async function startTelegramPolling(
       });
       if (!res.ok) {
         if (res.error_code === 409) {
-          // Another instance (e.g. Render/Cloud Run webhook) is receiving updates
-          botState.lastError = 'Polling paused: another bot instance or webhook is active (409).';
-          console.warn(botState.lastError);
+          botState.lastError =
+            'Polling paused: another bot instance or webhook is active (HTTP 409).';
+          console.warn('[TG]', botState.lastError);
           break;
         }
         botState.lastError = res.description || 'getUpdates failed';
@@ -514,24 +550,30 @@ export async function startTelegramPolling(
         try {
           await onUpdate(u);
         } catch (err) {
-          console.error('Error processing Telegram update:', err);
+          console.error('[TG] Error processing update:', err instanceof Error ? err.message : err);
         }
       }
     }
     pollingActive = false;
+    if (botState.mode === 'polling') botState.mode = 'idle';
   };
 
   loop().catch((err) => {
-    console.error('Telegram polling loop stopped:', err);
+    console.error('[TG] Polling loop stopped:', err instanceof Error ? err.message : err);
     pollingActive = false;
+    if (botState.mode === 'polling') botState.mode = 'idle';
   });
+}
+
+export function isWebhookModeActive(): boolean {
+  return botState.mode === 'webhook';
 }
 
 export async function bootstrapTelegramBot(
   onUpdate: (update: Record<string, unknown>) => Promise<void>,
 ): Promise<void> {
   if (!getBotToken()) {
-    console.log('Telegram Bot token not configured; skipping bot bootstrap.');
+    console.log('[TG] Bot token not configured (TELEGRAM_BOT_TOKEN / BOT_TOKEN); skipping bot bootstrap.');
     return;
   }
 
@@ -552,13 +594,12 @@ export async function bootstrapTelegramBot(
       await refreshWebhookStatus();
       return;
     }
-    // If webhook setup fails in auto mode, fall back cleanly to polling so /start ALWAYS responds
+    // In auto mode only, fall back cleanly to polling if webhook cannot be set
     if (desiredMode === 'auto') {
       await startTelegramPolling(onUpdate);
     }
     return;
   }
 
-  // No public HTTPS URL configured -> polling mode keeps /start responsive immediately
   await startTelegramPolling(onUpdate);
 }
