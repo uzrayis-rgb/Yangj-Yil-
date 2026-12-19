@@ -18,6 +18,9 @@ import {
   answerCallbackQuery,
   bootstrapTelegramBot,
   buildMainMenuKeyboard,
+  buildPersonalWishInvitationHtml,
+  buildPersonalWishInvitationText,
+  buildPersonalWishLink,
   downloadTelegramAudioFile,
   escapeHtml,
   getBotStatus,
@@ -489,6 +492,38 @@ setInterval(() => {
 }, 60_000).unref();
 
 // Shared Telegram Update Handler (used identically by BOTH Webhook AND Polling!)
+async function sendPersonalWishShareMessage(
+  chatId: number | string,
+  user: DbUser,
+  appBaseUrl: string,
+): Promise<void> {
+  const personalLink = buildPersonalWishLink(user.referralCode, appBaseUrl);
+  const invitationHtml = buildPersonalWishInvitationHtml(personalLink);
+  const invitationPlain = buildPersonalWishInvitationText(personalLink);
+  const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(personalLink)}&text=${encodeURIComponent(invitationPlain)}`;
+
+  await sendTelegramMessage(
+    chatId,
+    invitationHtml,
+    {
+      inline_keyboard: [
+        [{ text: '📤 Do‘stlarga ulashish', url: tgShareUrl }],
+        [
+          {
+            text: '🎄 Tilaklarimni ko‘rish',
+            web_app: { url: appBaseUrl ? `${appBaseUrl}/?open=wishes` : 'https://t.me' },
+          },
+          {
+            text: '⏳ Hisoblagich',
+            web_app: { url: appBaseUrl ? `${appBaseUrl}/?open=countdown` : 'https://t.me' },
+          },
+        ],
+      ],
+    },
+    { disableWebPagePreview: true },
+  );
+}
+
 async function handleTelegramUpdate(update: Record<string, unknown>): Promise<void> {
   const updateId = typeof update?.update_id === 'number' ? update.update_id : undefined;
   if (updateId !== undefined) {
@@ -496,16 +531,30 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
     processedUpdateIds.set(updateId, Date.now());
   }
 
-  // Handle inline admin buttons for music management
+  // Handle inline buttons (personal wish sharing + admin music management)
   if (update?.callback_query && typeof update.callback_query === 'object') {
     const cq = update.callback_query as {
       id: string;
-      from?: { id: number };
+      from?: { id: number; first_name?: string; last_name?: string; username?: string };
       message?: { chat?: { id: number } };
       data?: string;
     };
     const chatId = cq.message?.chat?.id;
     const data = cq.data || '';
+
+    if (data === 'share_my_link') {
+      await answerCallbackQuery(cq.id, 'Shaxsiy havolangiz tayyor!');
+      if (chatId && cq.from?.id) {
+        const { user } = upsertTelegramUser({
+          telegramId: cq.from.id,
+          firstName: cq.from.first_name,
+          lastName: cq.from.last_name,
+          username: cq.from.username,
+        });
+        await sendPersonalWishShareMessage(chatId, user, getPublicAppUrl());
+      }
+      return;
+    }
 
     if (!isTelegramAdmin(cq.from?.id)) {
       await answerCallbackQuery(cq.id, 'Bu tugma faqat administratorlar uchun.');
@@ -721,12 +770,34 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
   if (cmdToken === '/start') {
     const parts = rawText.split(/\s+/);
     const startParam = parts[1] && /^[a-zA-Z0-9_\-]{3,64}$/.test(parts[1]) ? parts[1] : '';
+    let inviterName: string | undefined;
     if (startParam && registeredUser) {
       recordReferralSafe(startParam, registeredUser.uid);
+      const db = getDb();
+      const inviter = Object.values(db.users).find(
+        (u) =>
+          !u.isBlocked &&
+          u.uid !== registeredUser!.uid &&
+          (u.referralCode === startParam || u.uid === startParam || u.telegramId === startParam),
+      );
+      if (inviter) inviterName = inviter.displayName;
     }
 
-    const menu = buildMainMenuKeyboard(appBaseUrl, startParam || undefined);
+    const menu = buildMainMenuKeyboard(appBaseUrl, startParam || undefined, inviterName);
     await sendTelegramWelcomePhoto(msg.chat.id, WELCOME_CAPTION_UZ, menu);
+    return;
+  }
+
+  // 3b. /share or /link — Send user's exact Uzbek personal wish-sharing invitation with clickable link
+  if (cmdToken === '/share' || cmdToken === '/link') {
+    if (registeredUser) {
+      await sendPersonalWishShareMessage(msg.chat.id, registeredUser, appBaseUrl);
+    } else {
+      await sendTelegramMessage(
+        msg.chat.id,
+        'Shaxsiy havolangizni olish uchun /start buyrug‘ini bosing.',
+      );
+    }
     return;
   }
 
@@ -760,9 +831,15 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
   }
 
   if (cmdToken === '/wishes') {
+    const db = getDb();
+    const isRevealed = Date.now() >= Date.parse(db.settings.revealAt);
+    const receivedCount = registeredUser ? registeredUser.receivedCount : 0;
+    const text = isRevealed
+      ? `🎄 <b>Tilaklarim</b>\nYangi yil muborak! Sizga jami <b>${receivedCount} ta</b> tilak kelgan. Ularni o‘qish uchun quyidagi tugmani bosing:`
+      : `🎄 <b>Tilaklarim</b>\nTilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄\n\nHozircha sizga kelgan tilaklar soni: <b>${receivedCount} ta</b>`;
     await sendTelegramMessage(
       msg.chat.id,
-      '🎄 <b>Tilaklarim</b>\nSizga yuborilgan Yangi yil tilaklari 2027-yil 1-yanvar soat 00:00 da ochiladi!',
+      text,
       {
         inline_keyboard: [
           [
@@ -771,6 +848,7 @@ async function handleTelegramUpdate(update: Record<string, unknown>): Promise<vo
               web_app: { url: appBaseUrl ? `${appBaseUrl}/?open=wishes` : 'https://t.me' },
             },
           ],
+          [{ text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' }],
         ],
       },
     );
@@ -1260,7 +1338,8 @@ async function startServer() {
     const db = getDb();
     const uid = req.tgUser!.uid;
     const revealAtMs = Date.parse(db.settings.revealAt);
-    const isRevealed = Date.now() >= revealAtMs || Boolean(req.tgIsAdmin);
+    // Strictly lock ALL received wishes until New Year (Asia/Tashkent, UTC+5) arrives
+    const isRevealed = Date.now() >= revealAtMs;
 
     const list = Object.values(db.wishes)
       .filter((w) => w.recipientId === uid && w.status !== 'deleted')

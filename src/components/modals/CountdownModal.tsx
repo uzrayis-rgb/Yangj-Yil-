@@ -72,7 +72,7 @@ export function CountdownModal({
           <div className="flex items-center justify-between px-4 py-3">
             <span className="text-[#c6bce3]">Holat</span>
             <span className="text-white text-xs sm:text-sm font-medium">
-              {isRevealed ? "Ochilgan — Yangi yil muborak!" : "Kutilmoqda (muhrlangan)"}
+              {isRevealed ? "Ochilgan — Yangi yil muborak!" : "Tilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄"}
             </span>
           </div>
         </div>

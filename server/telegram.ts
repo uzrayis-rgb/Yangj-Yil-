@@ -68,7 +68,59 @@ export function getPublicAppUrl(): string {
   return '';
 }
 
-export function buildMainMenuKeyboard(appBaseUrl: string, startParam?: string) {
+export function buildPersonalWishLink(referralCode: string, appBaseUrl: string): string {
+  const botUsername = getResolvedBotUsername();
+  const safeCode = encodeURIComponent(referralCode);
+  if (botUsername) {
+    return `https://t.me/${botUsername}?start=${safeCode}`;
+  }
+  return appBaseUrl ? `${appBaseUrl}/?ref=${safeCode}` : 'https://t.me';
+}
+
+export function buildPersonalWishInvitationText(link: string): string {
+  return [
+    '🎄✨ Sizdan bir iltimosim bor...',
+    '',
+    'Yangi yil yaqinlashmoqda. Bu yil sizdan men uchun oddiy sovg‘a emas, balki qalbingizdan chiqqan samimiy bir tilak kutaman. ❤️',
+    '',
+    'Balki bir og‘iz shirin so‘zingiz, chiroyli tilagingiz men uchun eng esda qolarli Yangi yil sovg‘asi bo‘lar...',
+    '',
+    'Men sizdan o‘zim uchun arzigulik, chin qalbingizdan chiqqan tilaklar kutib qolaman. 🥹🎁',
+    '',
+    '👇 Mana bu havola orqali menga o‘z tilagingizni yozib qoldiring:',
+    link,
+    '',
+    '❤️ Sizning tilagingiz men uchun juda qadrlidir!',
+    '',
+    '🔐 Eslatma: Siz yozgan tilak Yangi yil kirib kelganda ochiladi! 🎆',
+  ].join('\n');
+}
+
+export function buildPersonalWishInvitationHtml(link: string): string {
+  const safeLink = escapeHtml(link);
+  return [
+    '🎄✨ Sizdan bir iltimosim bor...',
+    '',
+    'Yangi yil yaqinlashmoqda. Bu yil sizdan men uchun oddiy sovg‘a emas, balki qalbingizdan chiqqan samimiy bir tilak kutaman. ❤️',
+    '',
+    'Balki bir og‘iz shirin so‘zingiz, chiroyli tilagingiz men uchun eng esda qolarli Yangi yil sovg‘asi bo‘lar...',
+    '',
+    'Men sizdan o‘zim uchun arzigulik, chin qalbingizdan chiqqan tilaklar kutib qolaman. 🥹🎁',
+    '',
+    '👇 Mana bu havola orqali menga o‘z tilagingizni yozib qoldiring:',
+    `<a href="${safeLink}">${safeLink}</a>`,
+    '',
+    '❤️ Sizning tilagingiz men uchun juda qadrlidir!',
+    '',
+    '🔐 Eslatma: Siz yozgan tilak Yangi yil kirib kelganda ochiladi! 🎆',
+  ].join('\n');
+}
+
+export function buildMainMenuKeyboard(
+  appBaseUrl: string,
+  startParam?: string,
+  inviterName?: string,
+) {
   const makeUrl = (open?: string): string => {
     if (!appBaseUrl) return 'https://t.me';
     const params = new URLSearchParams();
@@ -78,32 +130,47 @@ export function buildMainMenuKeyboard(appBaseUrl: string, startParam?: string) {
     return qs ? `${appBaseUrl}/?${qs}` : appBaseUrl;
   };
 
-  return {
-    inline_keyboard: [
-      [
-        {
-          text: '🎄 YANGI YIL MO‘JIZASIGA KIRISH',
-          web_app: { url: makeUrl() },
-        },
-      ],
-      [
-        { text: '🎁 50 xil Sovg‘alar', web_app: { url: makeUrl('gifts') } },
-        { text: '✉️ Tilak yuborish', web_app: { url: makeUrl('send') } },
-      ],
-      [
-        { text: '🎄 Tilaklarim', web_app: { url: makeUrl('wishes') } },
-        { text: '🏆 Reyting', web_app: { url: makeUrl('leaderboard') } },
-      ],
-      [
-        { text: '⏳ Hisoblagich', web_app: { url: makeUrl('countdown') } },
-        { text: '💌 Kelajak xati', web_app: { url: makeUrl('future') } },
-      ],
-      [
-        { text: '⭐ Vazifalar', web_app: { url: makeUrl('activities') } },
-        { text: '👤 Profilim', web_app: { url: makeUrl('profile') } },
-      ],
+  const rows: Array<Array<Record<string, unknown>>> = [];
+
+  if (startParam && inviterName) {
+    const shortName = inviterName.length > 22 ? `${inviterName.slice(0, 20)}…` : inviterName;
+    rows.push([
+      {
+        text: `✉️ ${shortName}ga tilak yuborish`,
+        web_app: { url: makeUrl('send') },
+      },
+    ]);
+  }
+
+  rows.push(
+    [
+      {
+        text: '🎄 YANGI YIL MO‘JIZASIGA KIRISH',
+        web_app: { url: makeUrl() },
+      },
     ],
-  };
+    [
+      { text: '🔗 Shaxsiy havolam', callback_data: 'share_my_link' },
+    ],
+    [
+      { text: '🎁 50 xil Sovg‘alar', web_app: { url: makeUrl('gifts') } },
+      { text: '✉️ Tilak yuborish', web_app: { url: makeUrl('send') } },
+    ],
+    [
+      { text: '🎄 Tilaklarim', web_app: { url: makeUrl('wishes') } },
+      { text: '🏆 Reyting', web_app: { url: makeUrl('leaderboard') } },
+    ],
+    [
+      { text: '⏳ Hisoblagich', web_app: { url: makeUrl('countdown') } },
+      { text: '💌 Kelajak xati', web_app: { url: makeUrl('future') } },
+    ],
+    [
+      { text: '⭐ Vazifalar', web_app: { url: makeUrl('activities') } },
+      { text: '👤 Profilim', web_app: { url: makeUrl('profile') } },
+    ],
+  );
+
+  return { inline_keyboard: rows };
 }
 
 export function verifyTelegramInitData(initData: string, botToken: string) {
@@ -225,13 +292,18 @@ export async function sendTelegramMessage(
   chatId: number | string,
   text: string,
   replyMarkup?: unknown,
+  options?: { disableWebPagePreview?: boolean },
 ): Promise<boolean> {
-  const res = await tgApi('sendMessage', {
+  const payload: Record<string, unknown> = {
     chat_id: chatId,
     text,
     parse_mode: 'HTML',
     reply_markup: replyMarkup,
-  });
+  };
+  if (options?.disableWebPagePreview) {
+    payload.link_preview_options = { is_disabled: true };
+  }
+  const res = await tgApi('sendMessage', payload);
   if (!res.ok) {
     console.error('Telegram sendMessage error:', res.description);
     botState.lastError = res.description || 'sendMessage failed';
@@ -375,6 +447,7 @@ export async function configureBotMenus(): Promise<void> {
   await tgApi('setMyCommands', {
     commands: [
       { command: 'start', description: 'Botni boshlash va asosiy menyu' },
+      { command: 'share', description: 'Shaxsiy tilak havolamni olish' },
       { command: 'menu', description: 'Asosiy menyuni ochish' },
       { command: 'gifts', description: '50 xil 3D sovg‘alar do‘koni' },
       { command: 'wishes', description: 'Tilaklarimni ko‘rish' },

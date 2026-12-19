@@ -198,7 +198,7 @@ export function WishesModal({
                   ) : (
                     <div className="flex items-center gap-2 pt-2 border-t border-white/10 text-xs text-[#c9bee8]">
                       <Lock className="w-3.5 h-3.5 text-[#e2b85b] shrink-0" />
-                      <span>Tilak matni 2027-yil 1-yanvar soat 00:00 da ochiladi.</span>
+                      <span>Tilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄</span>
                     </div>
                   )}
 

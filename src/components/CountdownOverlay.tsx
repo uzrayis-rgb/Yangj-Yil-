@@ -48,23 +48,28 @@ export function CountdownOverlay({
       type="button"
       onClick={onOpenDetails}
       aria-label="Yangi yil hisoblagichi tafsilotlari"
-      className="pointer-events-auto flex items-center gap-2 sm:gap-4 px-4 sm:px-6 py-2.5 sm:py-3 rounded-2xl bg-[#110c2a]/85 border border-[#e2b85b]/35 hover:border-[#e2b85b]/70 transition-colors shadow-xl cursor-pointer"
+      className="pointer-events-auto flex flex-col items-center gap-1.5 px-4 sm:px-6 py-2.5 sm:py-3 rounded-2xl bg-[#110c2a]/85 border border-[#e2b85b]/35 hover:border-[#e2b85b]/70 transition-colors shadow-xl cursor-pointer"
     >
-      {cells.map((cell, idx) => (
-        <div key={cell.label} className="flex items-center gap-2 sm:gap-4">
-          <div className="flex flex-col items-center min-w-[44px] sm:min-w-[56px]">
-            <span className="font-mono tabular-nums text-xl sm:text-3xl font-bold text-[#f9e19f] leading-none">
-              {cell.value}
-            </span>
-            <span className="text-[10px] sm:text-[11px] font-medium text-[#cfc5e8] mt-1 tracking-wide">
-              {cell.label}
-            </span>
+      <div className="flex items-center gap-2 sm:gap-4">
+        {cells.map((cell, idx) => (
+          <div key={cell.label} className="flex items-center gap-2 sm:gap-4">
+            <div className="flex flex-col items-center min-w-[44px] sm:min-w-[56px]">
+              <span className="font-mono tabular-nums text-xl sm:text-3xl font-bold text-[#f9e19f] leading-none">
+                {cell.value}
+              </span>
+              <span className="text-[10px] sm:text-[11px] font-medium text-[#cfc5e8] mt-1 tracking-wide">
+                {cell.label}
+              </span>
+            </div>
+            {idx < cells.length - 1 && (
+              <span className="text-[#e2b85b]/60 font-mono text-lg sm:text-2xl -mt-3">:</span>
+            )}
           </div>
-          {idx < cells.length - 1 && (
-            <span className="text-[#e2b85b]/60 font-mono text-lg sm:text-2xl -mt-3">:</span>
-          )}
-        </div>
-      ))}
+        ))}
+      </div>
+      <span className="text-[11px] text-[#f3e3b3]/90 font-medium tracking-wide">
+        Tilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄
+      </span>
     </button>
   );
 }

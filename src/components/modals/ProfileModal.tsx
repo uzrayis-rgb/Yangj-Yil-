@@ -1,8 +1,13 @@
 import { useState } from 'react';
-import { Copy, Check, LogOut, Share2, Shield } from 'lucide-react';
+import { Copy, Check, LogOut, Share2, Shield, MessageSquareText } from 'lucide-react';
 import { ModalShell } from '../ModalShell.tsx';
 import { completeActivity, updateOwnProfile } from '../../lib/store.ts';
-import { buildShareMessage, type UserProfile } from '../../types.ts';
+import {
+  buildShareMessage,
+  SHARE_MESSAGE_AFTER_LINK,
+  SHARE_MESSAGE_BEFORE_LINK,
+  type UserProfile,
+} from '../../types.ts';
 
 interface ProfileModalProps {
   profile: UserProfile | null;
@@ -25,7 +30,7 @@ export function ProfileModal({
   onProfileUpdated,
   onClose,
 }: ProfileModalProps) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'link' | 'message' | null>(null);
   const [displayName, setDisplayName] = useState(profile?.displayName || '');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -58,14 +63,25 @@ export function ProfileModal({
     ? `https://t.me/${botUsername}?start=${encodeURIComponent(profile.referralCode)}`
     : `${origin}/?ref=${encodeURIComponent(profile.referralCode)}`;
 
-  const handleCopy = async () => {
+  const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(personalLink);
-      setCopied(true);
+      setCopied('link');
       await completeActivity(profile.uid, 'share_link');
-      window.setTimeout(() => setCopied(false), 2000);
+      window.setTimeout(() => setCopied(null), 2000);
     } catch {
       setNotice("Havolani qo'lda nusxalang.");
+    }
+  };
+
+  const handleCopyInvitation = async () => {
+    try {
+      await navigator.clipboard.writeText(buildShareMessage(personalLink));
+      setCopied('message');
+      await completeActivity(profile.uid, 'share_link');
+      window.setTimeout(() => setCopied(null), 2000);
+    } catch {
+      setNotice("Taklif matnini qo'lda nusxalang.");
     }
   };
 
@@ -119,30 +135,57 @@ export function ProfileModal({
           </div>
         </div>
 
-        {/* Referral Link Box */}
+        {/* Referral Link & Invitation Preview Box */}
         <div className="p-4 rounded-xl bg-[#201448] border border-[#e2b85b]/35 space-y-3">
-          <p className="text-xs font-semibold text-[#f9e19f]">Shaxsiy taklif havolangiz</p>
-          <p className="text-xs font-mono break-all text-[#f3f0ff] bg-[#0d0824] px-3 py-2.5 rounded-lg border border-white/10">
+          <p className="text-xs font-semibold text-[#f9e19f]">Shaxsiy tilak havolangiz</p>
+          <a
+            href={personalLink}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="block text-xs font-mono break-all text-[#f9e19f] hover:text-white underline underline-offset-2 bg-[#0d0824] px-3 py-2.5 rounded-lg border border-white/10"
+          >
             {personalLink}
-          </p>
+          </a>
+
+          <div className="p-3 rounded-lg bg-[#0d0824]/80 border border-white/10 text-xs text-[#e6dcfb] leading-relaxed whitespace-pre-line max-h-48 overflow-y-auto space-y-1.5">
+            <p>{SHARE_MESSAGE_BEFORE_LINK}</p>
+            <a
+              href={personalLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block font-mono break-all text-[#f9e19f] hover:text-white underline underline-offset-2 py-0.5"
+            >
+              {personalLink}
+            </a>
+            <p>{SHARE_MESSAGE_AFTER_LINK}</p>
+          </div>
+
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
+              onClick={handleCopyLink}
+              className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
             >
-              {copied ? <Check className="w-4 h-4 text-[#f6dc99]" /> : <Copy className="w-4 h-4" />}
-              {copied ? 'Nusxalandi' : 'Nusxalash'}
+              {copied === 'link' ? <Check className="w-4 h-4 text-[#f6dc99]" /> : <Copy className="w-4 h-4" />}
+              {copied === 'link' ? 'Nusxalandi' : 'Havolani nusxalash'}
             </button>
             <button
               type="button"
-              onClick={handleTelegramShare}
-              className="inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#e2b85b] hover:bg-[#f0ca72] text-xs font-semibold text-[#140c30] cursor-pointer"
+              onClick={handleCopyInvitation}
+              className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
             >
-              <Share2 className="w-4 h-4" />
-              Telegramda ulashish
+              {copied === 'message' ? <Check className="w-4 h-4 text-[#f6dc99]" /> : <MessageSquareText className="w-4 h-4" />}
+              {copied === 'message' ? 'Matn nusxalandi' : 'Matnni nusxalash'}
             </button>
           </div>
+          <button
+            type="button"
+            onClick={handleTelegramShare}
+            className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#e2b85b] hover:bg-[#f0ca72] text-xs font-semibold text-[#140c30] cursor-pointer"
+          >
+            <Share2 className="w-4 h-4" />
+            Telegramda ulashish
+          </button>
         </div>
 
         {/* Verified Telegram Account Info (read-only) */}

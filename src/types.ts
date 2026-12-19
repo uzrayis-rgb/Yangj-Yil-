@@ -143,7 +143,7 @@ export const DEFAULT_REVEAL_ISO = '2026-12-31T19:00:00.000Z'; // 2027-01-01 00:0
 export const DEFAULT_FUTURE_ISO = '2027-12-31T19:00:00.000Z'; // 2028-01-01 00:00:00 Asia/Tashkent
 
 export const LOCKED_WISH_NOTICE_UZ =
-  "🎁 SIZGA YANGI YIL UCHUN TILAKLAR KELDI!\nKimlar sizga tilak yuborganini ko'rishingiz mumkin.\nAmmo ularning nima yozganini hozircha bilolmaysiz.\nBARCHA TILAKLAR 1-YANVAR SOAT 00:00 DA OCHILADI! 🎄";
+  "Tilaklaringiz Yangi yil kirib kelganda ochiladi! 🎄\nKimlar sizga tilak yuborganini va sonini ko‘rishingiz mumkin, ammo matnlar 2027-yil 1-yanvar soat 00:00 (Asia/Tashkent, UTC+5) da avtomatik ochiladi.";
 
 export const DAILY_ACTIVITIES: ActivityDefinition[] = [
   {
@@ -178,14 +178,26 @@ export const DAILY_ACTIVITIES: ActivityDefinition[] = [
   },
 ];
 
+export const SHARE_MESSAGE_BEFORE_LINK = [
+  '🎄✨ Sizdan bir iltimosim bor...',
+  '',
+  'Yangi yil yaqinlashmoqda. Bu yil sizdan men uchun oddiy sovg‘a emas, balki qalbingizdan chiqqan samimiy bir tilak kutaman. ❤️',
+  '',
+  'Balki bir og‘iz shirin so‘zingiz, chiroyli tilagingiz men uchun eng esda qolarli Yangi yil sovg‘asi bo‘lar...',
+  '',
+  'Men sizdan o‘zim uchun arzigulik, chin qalbingizdan chiqqan tilaklar kutib qolaman. 🥹🎁',
+  '',
+  '👇 Mana bu havola orqali menga o‘z tilagingizni yozib qoldiring:',
+].join('\n');
+
+export const SHARE_MESSAGE_AFTER_LINK = [
+  '❤️ Sizning tilagingiz men uchun juda qadrlidir!',
+  '',
+  '🔐 Eslatma: Siz yozgan tilak Yangi yil kirib kelganda ochiladi! 🎆',
+].join('\n');
+
 export function buildShareMessage(link: string): string {
-  return [
-    "🎄 Senga Yangi yil tilagi yubormoqchiman!",
-    "Menga ham tilak yubor, balki bu yilgi eng chiroyli tilak sendan bo'lar!",
-    "🎁 Mening maxsus havolam:",
-    link,
-    "Eslatma: Barcha tilaklar 1-yanvar soat 00:00 da ochiladi!",
-  ].join('\n');
+  return `${SHARE_MESSAGE_BEFORE_LINK}\n${link}\n\n${SHARE_MESSAGE_AFTER_LINK}`;
 }
 
 export function formatUzDateTime(date: Date | null | undefined): string {
