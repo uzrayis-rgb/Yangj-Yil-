@@ -9,8 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { auth } from '../../lib/firebase.ts';
-import { adminSyncMusicMetadata } from '../../lib/store.ts';
+import { getSessionToken } from '../../lib/session.ts';
 import { winterAudio } from '../../lib/audio.ts';
 import type { MusicTrackInfo, UserProfile } from '../../types.ts';
 
@@ -42,9 +41,9 @@ export function AdminMusicPanel({ adminProfile, onMusicChanged }: AdminMusicPane
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const getToken = async (): Promise<string> => {
-    const user = auth.currentUser;
-    if (!user) throw new Error("Qayta tizimga kiring.");
-    return user.getIdToken();
+    const token = getSessionToken();
+    if (!token) throw new Error('Telegram orqali qayta tizimga kiring.');
+    return token;
   };
 
   const stopPreview = useCallback(() => {
@@ -160,12 +159,6 @@ export function AdminMusicPanel({ adminProfile, onMusicChanged }: AdminMusicPane
       }
 
       if (activateOnUpload) {
-        await adminSyncMusicMetadata(adminProfile.uid, {
-          activeMusicId: data.track.id,
-          activeMusicName: data.track.name,
-          activeMusicUrl: data.track.url,
-          musicVersion: data.version || Date.now(),
-        });
         await winterAudio.syncActiveTrack({
           id: data.track.id,
           name: data.track.name,
@@ -219,12 +212,6 @@ export function AdminMusicPanel({ adminProfile, onMusicChanged }: AdminMusicPane
       };
       if (!res.ok || !data.ok) throw new Error(data.error || "Musiqani almashtirib bo'lmadi.");
 
-      await adminSyncMusicMetadata(adminProfile.uid, {
-        activeMusicId: data.activeTrack?.id || null,
-        activeMusicName: data.activeTrack?.name || null,
-        activeMusicUrl: data.activeTrack?.url || null,
-        musicVersion: data.version || Date.now(),
-      });
       await winterAudio.syncActiveTrack(
         data.activeTrack
           ? {
@@ -273,12 +260,6 @@ export function AdminMusicPanel({ adminProfile, onMusicChanged }: AdminMusicPane
       if (!res.ok || !data.ok) throw new Error(data.error || "Musiqani o'chirib bo'lmadi.");
 
       if (activeTrackId === track.id) {
-        await adminSyncMusicMetadata(adminProfile.uid, {
-          activeMusicId: null,
-          activeMusicName: null,
-          activeMusicUrl: null,
-          musicVersion: data.version || Date.now(),
-        });
         await winterAudio.syncActiveTrack(null);
         onMusicChanged();
       }

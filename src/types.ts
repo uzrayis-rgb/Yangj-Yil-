@@ -139,7 +139,6 @@ export interface ActivityDefinition {
   actionModal: VillageModal;
 }
 
-export const ADMIN_EMAIL = 'uzrayis@gmail.com';
 export const DEFAULT_REVEAL_ISO = '2026-12-31T19:00:00.000Z'; // 2027-01-01 00:00:00 Asia/Tashkent
 export const DEFAULT_FUTURE_ISO = '2027-12-31T19:00:00.000Z'; // 2028-01-01 00:00:00 Asia/Tashkent
 

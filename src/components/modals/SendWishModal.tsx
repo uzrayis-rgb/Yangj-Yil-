@@ -32,7 +32,7 @@ export function SendWishModal({
     profile?.username ? 'username' : 'name',
   );
   const [customName, setCustomName] = useState(profile?.displayName || '');
-  const [usernameValue, setUsernameValue] = useState(profile?.username || '');
+  const usernameValue = profile?.username || '';
   const [wishText, setWishText] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -209,14 +209,11 @@ export function SendWishModal({
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#0d0824] border border-white/15 text-sm text-white focus:outline-none focus:border-[#e2b85b]"
                 />
               ) : (
-                <input
-                  type="text"
-                  value={usernameValue}
-                  onChange={(e) => setUsernameValue(e.target.value)}
-                  maxLength={64}
-                  placeholder="@username"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0d0824] border border-white/15 text-sm text-white focus:outline-none focus:border-[#e2b85b]"
-                />
+                <div className="w-full px-3.5 py-2.5 rounded-xl bg-[#0d0824] border border-white/15 text-sm text-[#f9e19f] font-mono">
+                  {profile.username
+                    ? `@${profile.username}`
+                    : "Telegram profilingizda @username o'rnatilmagan — ism variantidan foydalaning."}
+                </div>
               )}
             </div>
 

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Ban, CheckCircle, Trash2 } from 'lucide-react';
+import { Ban, CheckCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { ModalShell } from '../ModalShell.tsx';
 import { AdminMusicPanel } from './AdminMusicPanel.tsx';
+import { apiFetch } from '../../lib/session.ts';
 import {
   adminDeleteTreeGift,
   adminDeleteWish,
@@ -45,11 +46,23 @@ export function AdminModal({ adminProfile, treeGifts, onSettingsUpdated, onClose
   const [revealInput, setRevealInput] = useState('');
   const [futureInput, setFutureInput] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  const [botStatus, setBotStatus] = useState<{
+    configured: boolean;
+    botUsername: string | null;
+    mode: string;
+    webhookUrl: string | null;
+    pendingUpdates: number;
+    lastError: string | null;
+  } | null>(null);
 
   const load = async () => {
     setLoading(true);
     try {
-      const data = await fetchAdminOverview();
+      const [data, bStatus] = await Promise.all([
+        fetchAdminOverview(),
+        fetch('/api/telegram/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (bStatus) setBotStatus(bStatus);
       setProfiles(data.profiles);
       setWishes(data.wishes);
       setReports(data.reports);
@@ -131,21 +144,54 @@ export function AdminModal({ adminProfile, treeGifts, onSettingsUpdated, onClose
         {loading ? (
           <p className="py-10 text-center text-sm text-[#c6bce3]">Yuklanmoqda...</p>
         ) : tab === 'stats' ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            {[
-              { label: "Jami foydalanuvchilar", val: stats.totalUsers },
-              { label: "Faol ishtirokchilar", val: stats.activeUsers },
-              { label: "Jami tilaklar", val: stats.totalWishes },
-              { label: "Archa ostidagi sovg‘alar", val: treeGifts.length },
-              { label: "Jami takliflar", val: stats.totalReferrals },
-              { label: "Ochiq shikoyatlar", val: stats.openReports },
-            ].map((k) => (
-              <div key={k.label} className="p-4 rounded-xl bg-white/[0.04] border border-white/10">
-                <p className="font-mono tabular-nums text-2xl font-bold text-[#f9e19f]">{k.val}</p>
-                <p className="text-xs text-[#c6bce3] mt-1">{k.label}</p>
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              {[
+                { label: "Jami foydalanuvchilar", val: stats.totalUsers },
+                { label: "Faol ishtirokchilar", val: stats.activeUsers },
+                { label: "Jami tilaklar", val: stats.totalWishes },
+                { label: "Archa ostidagi sovg‘alar", val: treeGifts.length },
+                { label: "Jami takliflar", val: stats.totalReferrals },
+                { label: "Ochiq shikoyatlar", val: stats.openReports },
+              ].map((k) => (
+                <div key={k.label} className="p-4 rounded-xl bg-white/[0.04] border border-white/10">
+                  <p className="font-mono tabular-nums text-2xl font-bold text-[#f9e19f]">{k.val}</p>
+                  <p className="text-xs text-[#c6bce3] mt-1">{k.label}</p>
+                </div>
+              ))}
+            </div>
+            {botStatus && (
+              <div className="mt-3 p-4 rounded-xl bg-white/[0.04] border border-white/10 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#f9e19f]">Telegram Bot holati</p>
+                    <p className="text-xs text-[#cfc5e8] mt-0.5">
+                      @{botStatus.botUsername || '—'} · Rejim: <strong className="text-white">{botStatus.mode}</strong> · Navbatda: {botStatus.pendingUpdates}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await apiFetch('/api/telegram/register-webhook', { method: 'POST' });
+                        setNotice('Telegram webhook qayta ulandi.');
+                        await load();
+                      } catch (err) {
+                        setNotice(err instanceof Error ? err.message : 'Webhook ulashda xatolik.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#229ED9] hover:bg-[#1f90c6] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Webhookni ulash
+                  </button>
+                </div>
+                {botStatus.lastError && (
+                  <p className="text-[11px] text-rose-200 break-words">Oxirgi xatolik: {botStatus.lastError}</p>
+                )}
               </div>
-            ))}
-          </div>
+            )}
+          </>
         ) : tab === 'music' ? (
           <AdminMusicPanel adminProfile={adminProfile} onMusicChanged={onSettingsUpdated} />
         ) : tab === 'gifts' ? (

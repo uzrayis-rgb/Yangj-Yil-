@@ -27,7 +27,6 @@ export function ProfileModal({
 }: ProfileModalProps) {
   const [copied, setCopied] = useState(false);
   const [displayName, setDisplayName] = useState(profile?.displayName || '');
-  const [username, setUsername] = useState(profile?.username || '');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -81,8 +80,8 @@ export function ProfileModal({
     setSaving(true);
     setNotice(null);
     try {
-      await updateOwnProfile(profile.uid, { displayName, username });
-      onProfileUpdated(displayName.trim(), username.trim().replace(/^@/, '') || undefined);
+      const updated = await updateOwnProfile(profile.uid, { displayName });
+      onProfileUpdated(updated.displayName, updated.username);
       setNotice("Profil yangilandi.");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Yangilashda xatolik.");
@@ -146,30 +145,32 @@ export function ProfileModal({
           </div>
         </div>
 
-        {/* Edit Profile */}
+        {/* Verified Telegram Account Info (read-only) */}
         <div className="space-y-3 pt-2 border-t border-white/10">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-[#cfc5e8] mb-1">Ko'rinadigan ism</label>
-              <input
-                type="text"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                maxLength={120}
-                className="w-full px-3 py-2 rounded-lg bg-[#0d0824] border border-white/15 text-sm text-white focus:outline-none focus:border-[#e2b85b]"
-              />
+            <div className="p-3 rounded-lg bg-[#0d0824] border border-white/10">
+              <p className="text-[10px] uppercase tracking-wider text-[#a99ec9]">Tasdiqlangan Telegram ID</p>
+              <p className="font-mono text-sm text-[#f9e19f] mt-0.5 tabular-nums">
+                {profile.telegramId || '—'}
+              </p>
             </div>
-            <div>
-              <label className="block text-xs text-[#cfc5e8] mb-1">Telegram username</label>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                maxLength={64}
-                placeholder="username"
-                className="w-full px-3 py-2 rounded-lg bg-[#0d0824] border border-white/15 text-sm text-white focus:outline-none focus:border-[#e2b85b]"
-              />
+            <div className="p-3 rounded-lg bg-[#0d0824] border border-white/10">
+              <p className="text-[10px] uppercase tracking-wider text-[#a99ec9]">Telegram username</p>
+              <p className="font-mono text-sm text-white mt-0.5 truncate">
+                {profile.username ? `@${profile.username}` : 'O‘rnatilmagan'}
+              </p>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-[#cfc5e8] mb-1">Ko'rinadigan ism</label>
+            <input
+              type="text"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              maxLength={120}
+              className="w-full px-3 py-2 rounded-lg bg-[#0d0824] border border-white/15 text-sm text-white focus:outline-none focus:border-[#e2b85b]"
+            />
           </div>
 
           {notice && <p className="text-xs text-[#f6dc99]">{notice}</p>}

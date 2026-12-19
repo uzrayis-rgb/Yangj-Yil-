@@ -1,28 +1,26 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   ChevronDown,
   ChevronUp,
   Gift,
   Pause,
   Play,
+  Send,
   Shield,
   User as UserIcon,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { auth, logOut, signInWithGoogle, testConnection } from './lib/firebase.ts';
 import {
   adminDeleteTreeGift,
+  authenticateWithTelegramInitData,
   completeActivity,
-  ensureUserProfile,
   fetchAppSettings,
   getPublicProfileByRefOrUid,
   recordReferral,
+  signOutTelegram,
   subscribeTreeGifts,
 } from './lib/store.ts';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from './lib/firebase.ts';
 import { winterAudio, type MusicSnapshot } from './lib/audio.ts';
 import { WinterVillage3D } from './components/WinterVillage3D.tsx';
 import { CountdownOverlay } from './components/CountdownOverlay.tsx';
@@ -38,8 +36,8 @@ import { ProfileModal } from './components/modals/ProfileModal.tsx';
 import { InfoModal } from './components/modals/InfoModal.tsx';
 import { AdminModal } from './components/modals/AdminModal.tsx';
 import { GiftShopModal } from './components/modals/GiftShopModal.tsx';
+import { TelegramAuthRequiredModal } from './components/modals/TelegramAuthRequiredModal.tsx';
 import {
-  ADMIN_EMAIL,
   DEFAULT_FUTURE_ISO,
   DEFAULT_REVEAL_ISO,
   type ActiveMusicResponse,
@@ -53,6 +51,18 @@ interface TelegramWebApp {
   expand?: () => void;
   initData?: string;
 }
+
+const OPENABLE_MODALS = new Set<Exclude<VillageModal, null | 'admin'>>([
+  'wishes',
+  'send',
+  'gifts',
+  'leaderboard',
+  'future',
+  'countdown',
+  'activities',
+  'profile',
+  'info',
+]);
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
   state = { hasError: false };
@@ -85,8 +95,10 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boole
 
 function MagicNewYearApp() {
   const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [showTelegramPrompt, setShowTelegramPrompt] = useState(false);
   const [activeModal, setActiveModal] = useState<VillageModal>(null);
   const [referralRecipient, setReferralRecipient] = useState<UserProfile | null>(null);
   const [pendingRefCode, setPendingRefCode] = useState<string | null>(null);
@@ -114,33 +126,24 @@ function MagicNewYearApp() {
   const [force2D, setForce2D] = useState(false);
   const [celebrating, setCelebrating] = useState(false);
   const celebratedRef = useRef(false);
-  const tgMetaRef = useRef<{
-    telegramId?: string;
-    username?: string;
-    firstName?: string;
-    lastName?: string;
-    photoUrl?: string;
-  }>({});
 
   const isRevealed = serverNowMs >= revealAtMs;
   const remainingMs = Math.max(0, revealAtMs - serverNowMs);
-  const isAdmin = Boolean(user?.email === ADMIN_EMAIL && user?.emailVerified);
 
-  // 1. Validate Firestore connectivity on mount + real-time gifts stream
+  // 1. Real-time 3D gifts stream via SSE + polling fallback
   useEffect(() => {
-    testConnection();
     const unsubGifts = subscribeTreeGifts((list) => {
       setTreeGifts(list);
       const nextIds = new Set(list.map((g) => g.id));
       if (initialGiftsLoadedRef.current) {
-        let arrivedForMe = false;
+        let arrived = false;
         for (const g of list) {
           if (!prevGiftIdsRef.current.has(g.id)) {
-            arrivedForMe = true;
+            arrived = true;
             break;
           }
         }
-        if (arrivedForMe) {
+        if (arrived) {
           winterAudio.playSfx('receive');
         }
       } else {
@@ -164,6 +167,7 @@ function MagicNewYearApp() {
           revealAtMs: number;
           futureLetterUnlockAtMs: number;
           botUsername: string | null;
+          announcementUz?: string;
         };
         const rttHalf = (after - before) / 2;
         const offset = data.serverNowMs + rttHalf - after;
@@ -172,20 +176,10 @@ function MagicNewYearApp() {
         setRevealAtMs(data.revealAtMs);
         setFutureUnlockAtMs(data.futureLetterUnlockAtMs);
         if (data.botUsername) setBotUsername(data.botUsername);
+        if (typeof data.announcementUz === 'string') setAnnouncement(data.announcementUz);
       }
     } catch {
       // keep existing offset silently
-    }
-
-    try {
-      const settings = await fetchAppSettings();
-      if (settings.revealAt) setRevealAtMs(settings.revealAt.getTime());
-      if (settings.futureLetterUnlockAt) {
-        setFutureUnlockAtMs(settings.futureLetterUnlockAt.getTime());
-      }
-      setAnnouncement(settings.announcementUz || '');
-    } catch {
-      // defaults stay active
     }
   }, []);
 
@@ -195,7 +189,7 @@ function MagicNewYearApp() {
     return () => window.clearInterval(resync);
   }, [syncTimeAndSettings]);
 
-  // Live 1-second authoritative tick + automatic midnight reveal trigger
+  // Live authoritative tick + automatic midnight reveal celebration
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now() + serverOffsetMs;
@@ -209,83 +203,75 @@ function MagicNewYearApp() {
     return () => window.clearInterval(timer);
   }, [serverOffsetMs, revealAtMs]);
 
-  // 3. Detect Telegram Mini App & referral deep link
+  // 3. Telegram-Only Authentication via WebApp initData (ZERO Google Auth!)
+  const runTelegramAuth = useCallback(async () => {
+    setAuthError(null);
+    const tg = (window as unknown as { Telegram?: { WebApp?: TelegramWebApp } }).Telegram?.WebApp;
+    tg?.ready?.();
+    tg?.expand?.();
+
+    const initData = tg?.initData || '';
+    if (!initData || initData.length < 10) {
+      setProfile(null);
+      setIsAdmin(false);
+      setAuthReady(true);
+      return;
+    }
+
+    try {
+      const res = await authenticateWithTelegramInitData(initData);
+      setProfile(res.profile);
+      setIsAdmin(res.isAdmin);
+      setShowTelegramPrompt(false);
+      if (res.startParam) {
+        setPendingRefCode((prev) => prev || res.startParam);
+      }
+    } catch (err) {
+      setProfile(null);
+      setIsAdmin(false);
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Telegram autentifikatsiyasi amalga oshmadi.',
+      );
+    } finally {
+      setAuthReady(true);
+    }
+  }, []);
+
+  // Read URL deep links (?ref=, ?start=, ?open=) & authenticate on mount
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const ref = params.get('ref') || params.get('start');
     if (ref) setPendingRefCode(ref);
 
-    const tg = (window as unknown as { Telegram?: { WebApp?: TelegramWebApp } }).Telegram?.WebApp;
-    if (tg) {
-      tg.ready?.();
-      tg.expand?.();
-      if (tg.initData && tg.initData.length > 10) {
-        fetch('/api/telegram/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ initData: tg.initData }),
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data?.ok && data.user) {
-              tgMetaRef.current = data.user;
-              if (data.startParam && !ref) {
-                setPendingRefCode(String(data.startParam));
-              }
-            }
-          })
-          .catch(() => undefined);
-      }
+    const openTarget = params.get('open') as Exclude<VillageModal, null | 'admin'> | null;
+    if (openTarget && OPENABLE_MODALS.has(openTarget)) {
+      setActiveModal(openTarget);
     }
-  }, []);
 
-  // Resolve referral recipient card
+    runTelegramAuth();
+  }, [runTelegramAuth]);
+
+  // Resolve referral recipient card & record referral when signed in
   useEffect(() => {
     if (!pendingRefCode) return;
     getPublicProfileByRefOrUid(pendingRefCode).then((found) => {
       if (found) {
         setReferralRecipient(found);
-        setActiveModal('send');
+        setActiveModal((curr) => curr || 'send');
       }
     });
-  }, [pendingRefCode]);
-
-  // 4. Auth state listener & Firestore profile sync
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      if (!nextUser) {
-        setProfile(null);
-        setAuthReady(true);
-        return;
-      }
-      try {
-        const prof = await ensureUserProfile(nextUser, tgMetaRef.current);
-        setProfile(prof);
-        if (referralRecipient && referralRecipient.uid !== prof.uid) {
-          recordReferral(referralRecipient.uid, prof.uid);
-        }
-      } catch (err) {
-        console.error('Profile sync failed:', err);
-      } finally {
-        setAuthReady(true);
-      }
-    });
-    return unsub;
-  }, [referralRecipient]);
-
-  // Record referral when user signs in with pending recipient
-  const refreshProfile = useCallback(async () => {
-    if (!auth.currentUser) return;
-    try {
-      const updated = await ensureUserProfile(auth.currentUser, tgMetaRef.current);
-      setProfile(updated);
-    } catch {
-      // ignore
+    if (profile && pendingRefCode !== profile.uid && pendingRefCode !== profile.telegramId) {
+      recordReferral(pendingRefCode, profile.uid);
     }
-  }, []);
+  }, [pendingRefCode, profile]);
 
-  // Sync active background music from server & Firestore without repeated downloads
+  const refreshProfile = useCallback(async () => {
+    await runTelegramAuth();
+  }, [runTelegramAuth]);
+
+  // 4. Sync active background music via SSE + polling without repeated downloads
   const syncActiveMusic = useCallback(async () => {
     try {
       const res = await fetch('/api/music/active', { cache: 'no-store' });
@@ -306,51 +292,56 @@ function MagicNewYearApp() {
     }
   }, []);
 
-  // Subscribe to background music engine & unlock on first user interaction
   useEffect(() => {
     const unsub = winterAudio.subscribeSnapshot((next) => {
       setMusicSnap(next);
     });
     syncActiveMusic();
 
-    const interval = window.setInterval(syncActiveMusic, 20_000);
+    const interval = window.setInterval(syncActiveMusic, 25_000);
     const onVis = () => {
       if (document.visibilityState === 'visible') syncActiveMusic();
     };
     document.addEventListener('visibilitychange', onVis);
 
-    // Real-time Firestore trigger when admin changes music from Admin Panel
-    const unsubSettings = onSnapshot(
-      doc(db, 'app_settings', 'global'),
-      (snap) => {
-        if (!snap.exists()) return;
-        const d = snap.data() as Record<string, unknown>;
-        if (typeof d.activeMusicId === 'string' && typeof d.activeMusicUrl === 'string') {
-          winterAudio.syncActiveTrack({
-            id: d.activeMusicId,
-            name: typeof d.activeMusicName === 'string' ? d.activeMusicName : 'Yangi yil musiqasi',
-            url: d.activeMusicUrl,
-            version: typeof d.musicVersion === 'number' ? d.musicVersion : 1,
-          });
-        } else if (typeof d.musicVersion === 'number') {
+    let es: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource('/api/events');
+      es.addEventListener('music', (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as ActiveMusicResponse;
+          if (data.activeTrack) {
+            winterAudio.syncActiveTrack({
+              id: data.activeTrack.id,
+              name: data.activeTrack.name,
+              url: data.activeTrack.url,
+              version: data.version,
+            });
+          } else {
+            winterAudio.syncActiveTrack(null);
+          }
+        } catch {
           syncActiveMusic();
         }
-      },
-      () => undefined,
-    );
+      });
+      es.addEventListener('settings', () => {
+        syncTimeAndSettings();
+      });
+    }
 
     const onGesture = () => {
       winterAudio.unlockFromGesture();
     };
     window.addEventListener('pointerdown', onGesture, { once: true });
+
     return () => {
       unsub();
-      unsubSettings();
+      es?.close();
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pointerdown', onGesture);
     };
-  }, [syncActiveMusic]);
+  }, [syncActiveMusic, syncTimeAndSettings]);
 
   const handleSelectObject = useCallback(
     (target: Exclude<VillageModal, null | 'admin'>) => {
@@ -361,17 +352,24 @@ function MagicNewYearApp() {
       else if (target === 'countdown') winterAudio.playSfx('countdown');
       else winterAudio.playSfx('menu');
 
-      if (profile && target === 'info') {
-        completeActivity(profile.uid, 'visit_village');
-      }
-      if (profile && target === 'leaderboard') {
-        completeActivity(profile.uid, 'check_leaderboard');
-      }
+      if (profile && target === 'info') completeActivity(profile.uid, 'visit_village');
+      if (profile && target === 'leaderboard') completeActivity(profile.uid, 'check_leaderboard');
       setSelectedGift(null);
       setActiveModal(target);
     },
     [profile],
   );
+
+  const handleRequireSignIn = useCallback(() => {
+    winterAudio.unlockFromGesture();
+    winterAudio.playSfx('click');
+    const tg = (window as unknown as { Telegram?: { WebApp?: TelegramWebApp } }).Telegram?.WebApp;
+    if (tg?.initData && tg.initData.length >= 10) {
+      runTelegramAuth();
+    } else {
+      setShowTelegramPrompt(true);
+    }
+  }, [runTelegramAuth]);
 
   const handleInspectGift = useCallback((gift: TreeGiftItem) => {
     winterAudio.unlockFromGesture();
@@ -392,16 +390,6 @@ function MagicNewYearApp() {
     },
     [profile, isAdmin],
   );
-
-  const handleSignIn = async () => {
-    try {
-      winterAudio.unlockFromGesture();
-      winterAudio.playSfx('click');
-      await signInWithGoogle();
-    } catch (err) {
-      console.error('Sign in failed:', err);
-    }
-  };
 
   const handleTogglePlayPause = async () => {
     await winterAudio.togglePlayPause();
@@ -433,6 +421,15 @@ function MagicNewYearApp() {
             ? 'Pauza'
             : 'Musiqa';
 
+  // Fetch settings on demand after admin edits
+  const handleSettingsUpdated = useCallback(async () => {
+    await syncTimeAndSettings();
+    const s = await fetchAppSettings();
+    setRevealAtMs(s.revealAt.getTime());
+    setFutureUnlockAtMs(s.futureLetterUnlockAt.getTime());
+    setAnnouncement(s.announcementUz || '');
+  }, [syncTimeAndSettings]);
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b0820] select-none">
       {/* Full-Viewport 3D Interactive Christmas Village */}
@@ -450,7 +447,7 @@ function MagicNewYearApp() {
       {/* Golden & Purple Celebration Fireworks at Midnight */}
       <FireworksCanvas active={celebrating || isRevealed} />
 
-      {/* Minimal Top HUD: Brand + Live Countdown + Auth */}
+      {/* Minimal Top HUD: Brand + Live Countdown + Telegram Profile */}
       <header className="fixed top-0 inset-x-0 z-20 pointer-events-none px-4 sm:px-6 pt-3 sm:pt-4 flex flex-col items-center gap-2.5">
         <div className="w-full max-w-6xl flex items-center justify-between gap-4">
           <button
@@ -483,13 +480,13 @@ function MagicNewYearApp() {
                     winterAudio.playSfx('menu');
                     setActiveModal('profile');
                   } else {
-                    handleSignIn();
+                    handleRequireSignIn();
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#e2b85b] hover:bg-[#f0ca72] text-[#140c30] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#229ED9] hover:bg-[#1e8ec4] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
-                <UserIcon className="w-3.5 h-3.5" />
-                {profile ? profile.displayName.split(' ')[0] : 'Kirish'}
+                {profile ? <UserIcon className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
+                {profile ? profile.displayName.split(' ')[0] : 'Telegram'}
               </button>
             )}
           </div>
@@ -508,7 +505,7 @@ function MagicNewYearApp() {
         )}
       </header>
 
-      {/* Floating Gift Inspector Card when clicking any gift under the tree */}
+      {/* Floating Gift Inspector Card */}
       {selectedGift && !activeModal && (
         <GiftInspectorCard
           gift={selectedGift}
@@ -614,7 +611,7 @@ function MagicNewYearApp() {
         <WishesModal
           profile={profile}
           isRevealed={isRevealed}
-          onRequireSignIn={handleSignIn}
+          onRequireSignIn={handleRequireSignIn}
           onOpenSend={() => setActiveModal('send')}
           onClose={() => setActiveModal(null)}
         />
@@ -624,7 +621,7 @@ function MagicNewYearApp() {
         <SendWishModal
           profile={profile}
           initialRecipient={referralRecipient}
-          onRequireSignIn={handleSignIn}
+          onRequireSignIn={handleRequireSignIn}
           onWishSent={refreshProfile}
           onClose={() => setActiveModal(null)}
         />
@@ -639,7 +636,7 @@ function MagicNewYearApp() {
           profile={profile}
           serverNowMs={serverNowMs}
           futureUnlockAtMs={futureUnlockAtMs}
-          onRequireSignIn={handleSignIn}
+          onRequireSignIn={handleRequireSignIn}
           onSaved={refreshProfile}
           onClose={() => setActiveModal(null)}
         />
@@ -668,9 +665,11 @@ function MagicNewYearApp() {
           profile={profile}
           botUsername={botUsername}
           isAdmin={isAdmin}
-          onRequireSignIn={handleSignIn}
+          onRequireSignIn={handleRequireSignIn}
           onSignOut={async () => {
-            await logOut();
+            await signOutTelegram();
+            setProfile(null);
+            setIsAdmin(false);
             setActiveModal(null);
           }}
           onOpenAdmin={() => setActiveModal('admin')}
@@ -693,7 +692,7 @@ function MagicNewYearApp() {
         <GiftShopModal
           profile={profile}
           existingGifts={treeGifts}
-          onRequireSignIn={handleSignIn}
+          onRequireSignIn={handleRequireSignIn}
           onGiftSent={(createdGift) => {
             setSelectedGift(createdGift);
             setActiveModal(null);
@@ -706,8 +705,17 @@ function MagicNewYearApp() {
         <AdminModal
           adminProfile={profile}
           treeGifts={treeGifts}
-          onSettingsUpdated={syncTimeAndSettings}
+          onSettingsUpdated={handleSettingsUpdated}
           onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {showTelegramPrompt && (
+        <TelegramAuthRequiredModal
+          botUsername={botUsername}
+          errorMessage={authError}
+          onRetry={runTelegramAuth}
+          onClose={() => setShowTelegramPrompt(false)}
         />
       )}
     </div>
