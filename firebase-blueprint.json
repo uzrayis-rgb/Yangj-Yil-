@@ -1,0 +1,246 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Private user account record including optional PII email and linked Telegram identity.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "telegramId": { "type": "string", "maxLength": 64 },
+        "username": { "type": "string", "maxLength": 64 },
+        "firstName": { "type": "string", "maxLength": 100 },
+        "lastName": { "type": "string", "maxLength": 100 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "referralCode": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isBlocked": { "type": "boolean" },
+        "receivedCount": { "type": "number" },
+        "sentCount": { "type": "number" },
+        "referralCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "referralCode", "isBlocked", "receivedCount", "sentCount", "referralCount", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public profile used for leaderboard rankings and referral wish recipient cards.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "username": { "type": "string", "maxLength": 64 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "referralCode": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "telegramId": { "type": "string", "maxLength": 64 },
+        "isBlocked": { "type": "boolean" },
+        "receivedCount": { "type": "number" },
+        "sentCount": { "type": "number" },
+        "referralCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "referralCode", "isBlocked", "receivedCount", "sentCount", "referralCount", "createdAt", "updatedAt"]
+    },
+    "WishMeta": {
+      "title": "WishMeta",
+      "description": "Publicly visible metadata of a New Year wish. Never stores the secret wishText before reveal.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slot": { "type": "number", "enum": [1, 2] },
+        "senderDisplayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "senderUsername": { "type": "string", "maxLength": 64 },
+        "identityType": { "type": "string", "enum": ["name", "username"] },
+        "recipientDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "reported", "deleted"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "recipientId", "slot", "senderDisplayName", "identityType", "recipientDisplayName", "status", "createdAt"]
+    },
+    "WishSecret": {
+      "title": "WishSecret",
+      "description": "Locked wish text protected by server timestamp rules until 2027-01-01 00:00:00 Asia/Tashkent.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "wishText": { "type": "string", "minLength": 2, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "recipientId", "wishText", "createdAt"]
+    },
+    "FutureLetterMeta": {
+      "title": "FutureLetterMeta",
+      "description": "Metadata for a locked personal letter to the user's future self.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "unlockAt": { "type": "string", "format": "date-time" },
+        "isUnlocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "unlockAt", "isUnlocked", "createdAt", "updatedAt"]
+    },
+    "FutureLetterSecret": {
+      "title": "FutureLetterSecret",
+      "description": "Locked body of a future letter, readable only after unlockAt.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "letterText": { "type": "string", "minLength": 5, "maxLength": 2500 },
+        "unlockAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "letterText", "unlockAt", "createdAt"]
+    },
+    "Referral": {
+      "title": "Referral",
+      "description": "Deduplicated referral record keyed by inviterId__invitedUserId.",
+      "type": "object",
+      "properties": {
+        "inviterId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitedUserId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviterId", "invitedUserId", "createdAt"]
+    },
+    "DailyProgress": {
+      "title": "DailyProgress",
+      "description": "Tracks user completion of optional New Year daily activities.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "activityKey": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "activityKey", "completedAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "User report flagging an inappropriate wish for administrator review.",
+      "type": "object",
+      "properties": {
+        "wishId": { "type": "string", "minLength": 3, "maxLength": 280 },
+        "reporterId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 400 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["wishId", "reporterId", "reason", "status", "createdAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global application settings managed by administrators.",
+      "type": "object",
+      "properties": {
+        "revealAt": { "type": "string", "format": "date-time" },
+        "futureLetterUnlockAt": { "type": "string", "format": "date-time" },
+        "announcementUz": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["revealAt", "futureLetterUnlockAt", "announcementUz", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable log of sensitive administrative actions.",
+      "type": "object",
+      "properties": {
+        "adminId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "targetId": { "type": "string", "maxLength": 200 },
+        "note": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminId", "action", "createdAt"]
+    },
+    "TreeGift": {
+      "title": "TreeGift",
+      "description": "Permanent 3D gift placed under the shared Christmas tree with real-time sync.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderTelegramId": { "type": "string", "maxLength": 64 },
+        "senderUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientTelegramId": { "type": "string", "maxLength": 64 },
+        "recipientUsername": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "recipientDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "giftModelId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "giftName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "customMessage": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "posX": { "type": "number" },
+        "posY": { "type": "number" },
+        "posZ": { "type": "number" },
+        "rotY": { "type": "number" },
+        "slotIndex": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "senderId", "senderUsername", "senderDisplayName",
+        "recipientId", "recipientUsername", "recipientDisplayName",
+        "giftModelId", "giftName", "customMessage",
+        "posX", "posY", "posZ", "rotY", "slotIndex", "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private user documents (PII isolated)."
+    },
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public leaderboard & referral cards without email PII."
+    },
+    "/wishes/{wishId}": {
+      "schema": { "$ref": "#/entities/WishMeta" },
+      "description": "Publicly visible wish metadata (no hidden wishText). Keyed by senderId__recipientId__slot."
+    },
+    "/wishes/{wishId}/secret/{secretId}": {
+      "schema": { "$ref": "#/entities/WishSecret" },
+      "description": "Locked wish text readable by recipient only after reveal timestamp."
+    },
+    "/tree_gifts/{giftId}": {
+      "schema": { "$ref": "#/entities/TreeGift" },
+      "description": "Shared real-time 3D gifts placed permanently around the central Christmas tree."
+    },
+    "/future_letters/{letterId}": {
+      "schema": { "$ref": "#/entities/FutureLetterMeta" },
+      "description": "Future letter metadata for the user."
+    },
+    "/future_letters/{letterId}/secret/{secretId}": {
+      "schema": { "$ref": "#/entities/FutureLetterSecret" },
+      "description": "Locked future letter body readable only after unlockAt."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/Referral" },
+      "description": "Deduplicated referral records keyed by inviterId__invitedUserId."
+    },
+    "/daily_progress/{progressId}": {
+      "schema": { "$ref": "#/entities/DailyProgress" },
+      "description": "Daily activity completion records keyed by userId__activityKey."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Reported inappropriate wishes for admin moderation."
+    },
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Global application settings (settingId: global)."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Trusted administrator UID allowlist."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin audit logs."
+    }
+  }
+}

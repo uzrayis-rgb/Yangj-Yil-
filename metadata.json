@@ -1,0 +1,6 @@
+{
+  "name": "00:00 — Magic New Year",
+  "description": "Sehrli 3D qishki qishloq, jonli Yangi yil hisoblagichi va 1-yanvar 00:00 da ochiladigan tilaklar platformasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

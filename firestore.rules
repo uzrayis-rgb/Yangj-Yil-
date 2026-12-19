@@ -1,0 +1,514 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 4 Phase 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Primitive Helpers ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'uzrayis@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidWishId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 300 && id.matches('^[a-zA-Z0-9_\\-]+__[a-zA-Z0-9_\\-]+__[12]$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function defaultRevealTimestamp() {
+      // 2026-12-31 19:00:00 UTC == 2027-01-01 00:00:00 Asia/Tashkent (UTC+5)
+      return timestamp.date(2026, 12, 31) + duration.value(19, 'h');
+    }
+
+    function currentRevealTimestamp() {
+      return exists(/databases/$(database)/documents/app_settings/global)
+        ? get(/databases/$(database)/documents/app_settings/global).data.revealAt
+        : defaultRevealTimestamp();
+    }
+
+    function isRevealTimeReached() {
+      return request.time >= currentRevealTimestamp();
+    }
+
+    function isNotBlocked(uid) {
+      return !exists(/databases/$(database)/documents/public_profiles/$(uid)) ||
+        get(/databases/$(database)/documents/public_profiles/$(uid)).data.isBlocked == false;
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'referralCode', 'isBlocked',
+          'receivedCount', 'sentCount', 'referralCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'telegramId', 'username', 'firstName', 'lastName',
+          'displayName', 'photoUrl', 'referralCode', 'isBlocked',
+          'receivedCount', 'sentCount', 'referralCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.referralCode is string && data.referralCode.size() >= 3 && data.referralCode.size() <= 64 && data.referralCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 64)) &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 64)) &&
+        (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 100)) &&
+        (!('lastName' in data) || (data.lastName is string && data.lastName.size() <= 100)) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        data.isBlocked is bool &&
+        data.receivedCount is number && data.receivedCount >= 0 &&
+        data.sentCount is number && data.sentCount >= 0 &&
+        data.referralCount is number && data.referralCount >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'referralCode', 'isBlocked',
+          'receivedCount', 'sentCount', 'referralCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'username', 'photoUrl', 'referralCode', 'telegramId',
+          'isBlocked', 'receivedCount', 'sentCount', 'referralCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.referralCode is string && data.referralCode.size() >= 3 && data.referralCode.size() <= 64 && data.referralCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 64)) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 64)) &&
+        data.isBlocked is bool &&
+        data.receivedCount is number && data.receivedCount >= 0 &&
+        data.sentCount is number && data.sentCount >= 0 &&
+        data.referralCount is number && data.referralCount >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWishMeta(data) {
+      return data.keys().hasAll([
+          'senderId', 'recipientId', 'slot', 'senderDisplayName',
+          'identityType', 'recipientDisplayName', 'status', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'senderId', 'recipientId', 'slot', 'senderDisplayName',
+          'senderUsername', 'identityType', 'recipientDisplayName', 'status', 'createdAt'
+        ]) &&
+        isValidId(data.senderId) &&
+        isValidId(data.recipientId) &&
+        (data.slot == 1 || data.slot == 2) &&
+        data.senderDisplayName is string && data.senderDisplayName.size() >= 1 && data.senderDisplayName.size() <= 100 &&
+        (!('senderUsername' in data) || (data.senderUsername is string && data.senderUsername.size() <= 64)) &&
+        (data.identityType == 'name' || data.identityType == 'username') &&
+        data.recipientDisplayName is string && data.recipientDisplayName.size() >= 1 && data.recipientDisplayName.size() <= 120 &&
+        (data.status == 'active' || data.status == 'reported' || data.status == 'deleted') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWishSecret(data) {
+      return data.keys().hasAll(['senderId', 'recipientId', 'wishText', 'createdAt']) &&
+        data.keys().hasOnly(['senderId', 'recipientId', 'wishText', 'createdAt']) &&
+        isValidId(data.senderId) &&
+        isValidId(data.recipientId) &&
+        data.wishText is string && data.wishText.size() >= 2 && data.wishText.size() <= 800 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFutureLetterMeta(data) {
+      return data.keys().hasAll(['userId', 'title', 'unlockAt', 'isUnlocked', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'title', 'unlockAt', 'isUnlocked', 'createdAt', 'updatedAt']) &&
+        isValidId(data.userId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.unlockAt is timestamp &&
+        data.isUnlocked is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFutureLetterSecret(data) {
+      return data.keys().hasAll(['userId', 'letterText', 'unlockAt', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'letterText', 'unlockAt', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.letterText is string && data.letterText.size() >= 5 && data.letterText.size() <= 2500 &&
+        data.unlockAt is timestamp &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll(['inviterId', 'invitedUserId', 'createdAt']) &&
+        data.keys().hasOnly(['inviterId', 'invitedUserId', 'createdAt']) &&
+        isValidId(data.inviterId) &&
+        isValidId(data.invitedUserId) &&
+        data.inviterId != data.invitedUserId &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidDailyProgress(data) {
+      return data.keys().hasAll(['userId', 'activityKey', 'completedAt']) &&
+        data.keys().hasOnly(['userId', 'activityKey', 'completedAt']) &&
+        isValidId(data.userId) &&
+        data.activityKey is string && data.activityKey.size() >= 2 && data.activityKey.size() <= 64 && data.activityKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.completedAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['wishId', 'reporterId', 'reason', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['wishId', 'reporterId', 'reason', 'status', 'createdAt']) &&
+        isValidWishId(data.wishId) &&
+        isValidId(data.reporterId) &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 400 &&
+        (data.status == 'open' || data.status == 'resolved' || data.status == 'dismissed') &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['revealAt', 'futureLetterUnlockAt', 'announcementUz', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'revealAt', 'futureLetterUnlockAt', 'announcementUz', 'updatedAt',
+          'activeMusicId', 'activeMusicName', 'activeMusicUrl', 'musicVersion'
+        ]) &&
+        data.revealAt is timestamp &&
+        data.futureLetterUnlockAt is timestamp &&
+        data.announcementUz is string && data.announcementUz.size() <= 500 &&
+        (!('activeMusicId' in data) || (data.activeMusicId is string && data.activeMusicId.size() <= 80)) &&
+        (!('activeMusicName' in data) || (data.activeMusicName is string && data.activeMusicName.size() <= 160)) &&
+        (!('activeMusicUrl' in data) || (data.activeMusicUrl is string && data.activeMusicUrl.size() <= 400)) &&
+        (!('musicVersion' in data) || (data.musicVersion is number && data.musicVersion >= 0)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['adminId', 'action', 'createdAt']) &&
+        data.keys().hasOnly(['adminId', 'action', 'targetId', 'note', 'createdAt']) &&
+        isValidId(data.adminId) &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 100 &&
+        (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 200)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 400)) &&
+        data.createdAt is timestamp;
+    }
+
+    // ---- 1. Private Users (PII Isolated) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().isBlocked == false &&
+        incoming().receivedCount == 0 &&
+        incoming().sentCount == 0 &&
+        incoming().referralCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(userId) && isValidUser(incoming()) && (
+        (isAdmin()) ||
+        (isOwner(userId) && isVerified() &&
+          incoming().uid == existing().uid &&
+          incoming().isBlocked == existing().isBlocked &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().receivedCount == existing().receivedCount &&
+          incoming().referralCount == existing().referralCount &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'firstName', 'lastName', 'photoUrl', 'telegramId', 'email', 'updatedAt']) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['sentCount', 'updatedAt']) && incoming().sentCount == existing().sentCount + 1)
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ---- 2. Public Profiles (Leaderboard & Referral Cards — NO Email PII) ----
+    match /public_profiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if resource.data.isBlocked == false || isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId) &&
+        isValidPublicProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().isBlocked == false &&
+        incoming().receivedCount == 0 &&
+        incoming().sentCount == 0 &&
+        incoming().referralCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(userId) && isValidPublicProfile(incoming()) && (
+        (isAdmin()) ||
+        // Action: owner edits display info or increments own sentCount
+        (isOwner(userId) && isVerified() &&
+          incoming().uid == existing().uid &&
+          incoming().isBlocked == existing().isBlocked &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().receivedCount == existing().receivedCount &&
+          incoming().referralCount == existing().referralCount &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'photoUrl', 'telegramId', 'updatedAt']) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['sentCount', 'updatedAt']) && incoming().sentCount == existing().sentCount + 1)
+          )
+        ) ||
+        // Action: atomic wish receipt increment (+1 only)
+        (isVerified() && isNotBlocked(request.auth.uid) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['receivedCount', 'updatedAt']) &&
+          incoming().receivedCount == existing().receivedCount + 1
+        ) ||
+        // Action: atomic referral increment (+1 only)
+        (isVerified() && isOwner(userId) == false &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['referralCount', 'updatedAt']) &&
+          incoming().referralCount == existing().referralCount + 1 &&
+          existsAfter(/databases/$(database)/documents/referrals/$(userId + '__' + request.auth.uid))
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ---- 3. Wishes Metadata (NEVER stores wishText!) ----
+    match /wishes/{wishId} {
+      allow get: if isSignedIn() && isValidWishId(wishId) && (
+        isAdmin() ||
+        existing().senderId == request.auth.uid ||
+        existing().recipientId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.recipientId == request.auth.uid ||
+        resource.data.senderId == request.auth.uid
+      );
+      allow create: if isVerified() && isValidWishId(wishId) &&
+        isValidWishMeta(incoming()) &&
+        isNotBlocked(request.auth.uid) &&
+        incoming().senderId == request.auth.uid &&
+        incoming().senderId != incoming().recipientId &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        (wishId == (incoming().senderId + '__' + incoming().recipientId + '__1') ||
+         wishId == (incoming().senderId + '__' + incoming().recipientId + '__2')) &&
+        ((wishId.matches('.*__1$') && incoming().slot == 1) || (wishId.matches('.*__2$') && incoming().slot == 2)) &&
+        exists(/databases/$(database)/documents/public_profiles/$(incoming().recipientId)) &&
+        existsAfter(/databases/$(database)/documents/wishes/$(wishId)/secret/content) &&
+        getAfter(/databases/$(database)/documents/public_profiles/$(incoming().recipientId)).data.receivedCount ==
+          get(/databases/$(database)/documents/public_profiles/$(incoming().recipientId)).data.receivedCount + 1;
+      allow update: if isSignedIn() && isValidWishId(wishId) && isValidWishMeta(incoming()) && (
+        (isAdmin()) ||
+        // Recipient can mark an active wish as reported
+        (isVerified() && existing().recipientId == request.auth.uid &&
+          existing().status == 'active' &&
+          incoming().status == 'reported' &&
+          incoming().senderId == existing().senderId &&
+          incoming().recipientId == existing().recipientId &&
+          incoming().slot == existing().slot &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+        )
+      );
+      allow delete: if isAdmin();
+
+      // ---- 3b. Secret Wish Content (LOCKED until Reveal Timestamp!) ----
+      match /secret/{secretId} {
+        allow get: if isSignedIn() && isValidWishId(wishId) && secretId == 'content' && (
+          isAdmin() ||
+          existing().senderId == request.auth.uid ||
+          (existing().recipientId == request.auth.uid && isRevealTimeReached())
+        );
+        allow list: if false;
+        allow create: if isVerified() && isValidWishId(wishId) && secretId == 'content' &&
+          isValidWishSecret(incoming()) &&
+          isNotBlocked(request.auth.uid) &&
+          incoming().senderId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/wishes/$(wishId)) &&
+          getAfter(/databases/$(database)/documents/wishes/$(wishId)).data.senderId == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/wishes/$(wishId)).data.recipientId == incoming().recipientId;
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---- 4. Future Letters (Locked until 2028-01-01 00:00:00 Asia/Tashkent) ----
+    match /future_letters/{letterId} {
+      allow get: if isSignedIn() && isValidId(letterId) && (isAdmin() || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isVerified() && isValidId(letterId) && letterId == request.auth.uid &&
+        isValidFutureLetterMeta(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().isUnlocked == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/future_letters/$(letterId)/secret/content);
+      allow update: if isSignedIn() && isValidId(letterId) && isValidFutureLetterMeta(incoming()) && (
+        isAdmin() ||
+        (isOwner(existing().userId) && isVerified() &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().unlockAt == existing().unlockAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'isUnlocked', 'updatedAt']) &&
+          (incoming().isUnlocked == existing().isUnlocked || request.time >= existing().unlockAt)
+        )
+      );
+      allow delete: if isAdmin();
+
+      match /secret/{secretId} {
+        allow get: if isSignedIn() && isValidId(letterId) && secretId == 'content' && (
+          isAdmin() ||
+          (existing().userId == request.auth.uid && request.time >= existing().unlockAt)
+        );
+        allow list: if false;
+        allow create: if isVerified() && isValidId(letterId) && letterId == request.auth.uid && secretId == 'content' &&
+          isValidFutureLetterSecret(incoming()) &&
+          incoming().userId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/future_letters/$(letterId));
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---- 5. Referrals (Deduplicated) ----
+    match /referrals/{referralId} {
+      allow get: if isSignedIn() && isValidId(referralId) && (
+        isAdmin() || existing().inviterId == request.auth.uid || existing().invitedUserId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (isAdmin() || resource.data.inviterId == request.auth.uid);
+      allow create: if isVerified() && isValidId(referralId) &&
+        isValidReferral(incoming()) &&
+        incoming().invitedUserId == request.auth.uid &&
+        referralId == (incoming().inviterId + '__' + incoming().invitedUserId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/public_profiles/$(incoming().inviterId));
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---- 6. Daily Activities Progress ----
+    match /daily_progress/{progressId} {
+      allow get: if isSignedIn() && isValidId(progressId) && (isAdmin() || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isVerified() && isValidId(progressId) &&
+        isValidDailyProgress(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        progressId == (incoming().userId + '__' + incoming().activityKey) &&
+        incoming().completedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---- 7. Reports ----
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (isAdmin() || existing().reporterId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(reportId) &&
+        isValidReport(incoming()) &&
+        incoming().reporterId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/wishes/$(incoming().wishId));
+      allow update: if isAdmin() && isValidId(reportId) && isValidReport(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // ---- 8. App Settings (Public Read, Admin Write) ----
+    match /app_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if false;
+      allow create, update: if isAdmin() && settingId == 'global' && isValidAppSettings(incoming());
+      allow delete: if false;
+    }
+
+    // ---- 9. Admins Allowlist ----
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // ---- 10. Admin Audit Logs ----
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming()) &&
+        incoming().adminId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---- 11. Shared 3D Gifts Under the Christmas Tree (Real-Time) ----
+    function isValidTreeGift(data) {
+      return data.keys().hasAll([
+          'senderId', 'senderUsername', 'senderDisplayName',
+          'recipientId', 'recipientUsername', 'recipientDisplayName',
+          'giftModelId', 'giftName', 'customMessage',
+          'posX', 'posY', 'posZ', 'rotY', 'slotIndex', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'senderId', 'senderTelegramId', 'senderUsername', 'senderDisplayName',
+          'recipientId', 'recipientTelegramId', 'recipientUsername', 'recipientDisplayName',
+          'giftModelId', 'giftName', 'customMessage',
+          'posX', 'posY', 'posZ', 'rotY', 'slotIndex', 'createdAt'
+        ]) &&
+        isValidId(data.senderId) &&
+        isValidId(data.recipientId) &&
+        (!('senderTelegramId' in data) || (data.senderTelegramId is string && data.senderTelegramId.size() <= 64)) &&
+        (!('recipientTelegramId' in data) || (data.recipientTelegramId is string && data.recipientTelegramId.size() <= 64)) &&
+        data.senderUsername is string && data.senderUsername.size() >= 1 && data.senderUsername.size() <= 80 &&
+        data.senderDisplayName is string && data.senderDisplayName.size() >= 1 && data.senderDisplayName.size() <= 120 &&
+        data.recipientUsername is string && data.recipientUsername.size() >= 1 && data.recipientUsername.size() <= 80 &&
+        data.recipientDisplayName is string && data.recipientDisplayName.size() >= 1 && data.recipientDisplayName.size() <= 120 &&
+        data.giftModelId is string && data.giftModelId.size() >= 2 && data.giftModelId.size() <= 64 && data.giftModelId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.giftName is string && data.giftName.size() >= 2 && data.giftName.size() <= 120 &&
+        data.customMessage is string && data.customMessage.size() >= 1 && data.customMessage.size() <= 600 &&
+        data.posX is number && data.posX >= -25 && data.posX <= 25 &&
+        data.posY is number && data.posY >= -1 && data.posY <= 5 &&
+        data.posZ is number && data.posZ >= -25 && data.posZ <= 25 &&
+        data.rotY is number && data.rotY >= -10 && data.rotY <= 10 &&
+        data.slotIndex is number && data.slotIndex >= 0 && data.slotIndex <= 10000 &&
+        data.createdAt is timestamp;
+    }
+
+    match /tree_gifts/{giftId} {
+      allow get: if isValidId(giftId);
+      allow list: if resource.data.slotIndex >= 0;
+      allow create: if isVerified() && isValidId(giftId) &&
+        isValidTreeGift(incoming()) &&
+        isNotBlocked(request.auth.uid) &&
+        incoming().senderId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/public_profiles/$(incoming().recipientId));
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}
